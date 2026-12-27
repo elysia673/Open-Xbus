@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 3.20)
+project(xbus_echo LANGUAGES CXX)
+
+find_package(xbus 2.4 CONFIG REQUIRED COMPONENTS ModuleSDK)
+add_executable(xiya-echo main.cpp)
+target_link_libraries(xiya-echo PRIVATE xbus::xiya_bus_cpp)
+add_executable(xiya-echo-client client.cpp)
+target_link_libraries(xiya-echo-client PRIVATE xbus::xiya_bus_cpp)
+include(GNUInstallDirs)
+install(TARGETS xiya-echo RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
