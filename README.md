@@ -91,4 +91,4 @@ cmake --build build --target xbus_inbox_bench xbus_disconnect_bench
 
 ## 许可
 
-本目录的项目代码尚未指定开源许可证。第三方 cJSON 的许可声明见 [third_party/cJSON/LICENSE](third_party/cJSON/LICENSE)，仅适用于该依赖。
+本目录的项目代码开源许可证Apache-2.0。第三方 cJSON 的许可声明见 [third_party/cJSON/LICENSE](third_party/cJSON/LICENSE)，仅适用于该依赖。
