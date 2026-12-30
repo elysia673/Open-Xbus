@@ -1,7 +1,9 @@
-#include "../bus_internal.h"
+#include "transaction.h"
+#include "timer_wheel.h"
 
 void xb_wheel_remove(xb_timer_wheel *wheel, xb_pending *base, xb_pending *p) {
     if (!p->bucket) return;
+    if (wheel->cursor == (unsigned)(p - base) + 1) wheel->cursor = p->next;
     if (p->prev) base[p->prev - 1].next = p->next;
     else wheel->heads[p->bucket - 1] = p->next;
     if (p->next) base[p->next - 1].prev = p->prev;

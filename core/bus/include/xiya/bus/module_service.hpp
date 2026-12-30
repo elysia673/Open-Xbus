@@ -30,6 +30,8 @@ public:
     ModuleService& operator=(const ModuleService&) = delete;
 
     virtual const char *name() const = 0;
+    // 在 open 之前设置。空值表示所有请求均为业务请求。
+    void set_probe_source(std::string source) { probe_source_ = std::move(source); }
     virtual void open(const char *socket_path) { open_bus(name(), socket_path); }
     virtual void close() noexcept {
         if (auto bus = endpoint()) bus->stop();
@@ -67,6 +69,12 @@ protected:
     virtual void on_stopping() noexcept {}
     virtual void on_stop() noexcept {}
 
+    const std::string& probe_source() const noexcept { return probe_source_; }
+
+    void set_executor(std::shared_ptr<Endpoint::Executor> executor) {
+        executor_ = std::move(executor);
+    }
+
     bool active() const noexcept { return state() != State::Stopped; }
 
     void open_bus(const char *address, const char *socket_path) {
@@ -78,6 +86,8 @@ protected:
             return;
         }
         Endpoint::Options opts;
+        opts.executor = executor_;
+        opts.probe_source = probe_source_;
         opts.socket_path = socket_path;
         opts.version = module_version();
         opts.contract_json = contract_json();
@@ -106,6 +116,8 @@ private:
     const std::shared_ptr<Hooks> hooks_ = std::make_shared<Hooks>(this);
     std::shared_ptr<Endpoint> endpoint() const noexcept { return std::atomic_load(&endpoint_); }
     std::shared_ptr<Endpoint> endpoint_;
+    std::shared_ptr<Endpoint::Executor> executor_;
+    std::string probe_source_;
 };
 
 } // namespace xiya::bus

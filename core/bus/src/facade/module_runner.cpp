@@ -67,20 +67,24 @@ int ModuleRunner::run(ModuleService& service, int argc, char* argv[]) {
 }
 
 int ModuleRunner::run(ModuleService& service, int argc, char* argv[], const std::function<void()>& observe) {
-    if (argc < 1 || argc > 3 || !argv || !argv[0] || (argc > 1 && !argv[1]) ||
-        (argc == 3 && !argv[2])) return 2;
+    if (argc < 1 || argc > 4 || !argv || !argv[0] || (argc > 1 && !argv[1]) ||
+        (argc >= 3 && !argv[2]) || (argc == 4 && !argv[3])) return 2;
     const char* slash = std::strrchr(argv[0], '/');
     const char* program = slash ? slash + 1 : argv[0];
-    const bool supervised = argc == 3 && std::strcmp(argv[1], "--supervised") == 0 && *argv[2];
+    const bool supervised = argc >= 3 && std::strcmp(argv[1], "--supervised") == 0 && *argv[2];
     const bool help = argc == 2 && std::strcmp(argv[1], "--help") == 0;
-    if (help || (argc == 3 && !supervised) || (argc == 2 && (!*argv[1] || argv[1][0] == '-'))) {
+    if (help || (argc >= 3 && !supervised) || (argc == 2 && (!*argv[1] || argv[1][0] == '-'))) {
         std::fprintf(help ? stdout : stderr, "Usage: %s [socket-path]\nDefault: XIYA_SOCKET or /tmp/xiya.sock\n", program);
         return help ? 0 : 2;
+    }
+    if (argc == 4 && (!*argv[3] || !service.name() || std::strcmp(service.name(), argv[3]))) {
+        std::fprintf(stderr, "%s: package module name mismatch, expected %s\n", program, argv[3]);
+        return 2;
     }
     if (service.state() != Module::State::Stopped || running.test_and_set()) return 1;
     struct Release { ~Release() { running.clear(); } } release;
     stopping = false;
-    const auto path = facade::socket_path_or_default(argc > 1 ? argv[argc - 1] : "");
+    const auto path = facade::socket_path_or_default(supervised ? argv[2] : argc > 1 ? argv[1] : "");
     try {
         Signal ignore(SIGPIPE, SIG_IGN), interrupt(SIGINT, request_stop), terminate(SIGTERM, request_stop);
         ReadyPipe pipe(supervised);

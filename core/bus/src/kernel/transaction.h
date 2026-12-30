@@ -26,6 +26,7 @@ typedef struct xb_pending {
     xb_pending_link from, to;
     xb_stream_route *stream; /* 仅在分块或双向传输期间分配，由本票独占 */
     int used;
+    uint64_t sampled_at_us; /* 零表示本次不采样 */
     uint64_t key;
     struct xb_conn *caller;
     uint64_t caller_id;
@@ -43,8 +44,9 @@ void xb_pending_arm(struct xb_reactor *r, xb_pending *p);
 xb_pending *xb_pending_put(struct xb_reactor *r, struct xb_conn *caller, uint64_t caller_id,
                            struct xb_conn *target, uint32_t timeout_ms);
 xb_pending *xb_pending_get(struct xb_reactor *r, uint64_t key);
-void xb_pending_erase(struct xb_reactor *r, size_t hole);
-void xb_pending_del(struct xb_reactor *r, uint64_t key);
+/* 只有完整票号匹配且本次成功回收才返回 1。 */
+int xb_pending_del(struct xb_reactor *r, uint64_t key);
+int xb_pending_expire_batch(struct xb_reactor *r, long long now, unsigned budget);
 void xb_pending_expire(struct xb_reactor *r, long long now);
 
 void xb_transactions_disconnect(struct xb_reactor *r, struct xb_conn *c);

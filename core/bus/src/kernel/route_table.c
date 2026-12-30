@@ -1,4 +1,5 @@
-#include "../bus_internal.h"
+#include "connection.h"
+#include "wire_internal.h"
 #include <assert.h>
 #include <string.h>
 

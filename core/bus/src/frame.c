@@ -15,6 +15,10 @@ static void put_u32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)v;
 }
 
+void xb_frame_resequence(uint8_t *frame, uint32_t sequence) {
+    put_u32(frame + 40, sequence);
+}
+
 static void put_u64(uint8_t *p, uint64_t v) {
     p[0] = (uint8_t)(v >> 56);
     p[1] = (uint8_t)(v >> 48);
@@ -111,7 +115,7 @@ static int frame_write_header_impl(const xbus_frame_header *header, uint16_t ver
     put_u32(out + 28, header->target_id);
     put_u32(out + 32, header->interface_id);
     put_u32(out + 36, header->method_id);
-    put_u32(out + 40, header->sequence);
+    xb_frame_resequence(out, header->sequence);
     put_u32(out + 44, 0);
     return XBUS_FRAME_OK;
 }

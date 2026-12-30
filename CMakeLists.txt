@@ -22,12 +22,19 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(cjson PUBLIC m)
 endif()
 add_subdirectory(core)
+add_library(module_executor STATIC modules/module_executor.cpp)
+target_include_directories(module_executor PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/modules/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_link_libraries(module_executor PUBLIC xiya_bus_cpp)
+
 add_library(device STATIC modules/device.cpp modules/discovery.cpp)
 target_include_directories(device PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/modules/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_link_libraries(device PUBLIC xiya_bus_cpp)
-foreach(lib xiya_bus xiya_bus_cpp xiya_json_template xiya_json_write device)
+set(xbus_libraries xiya_bus xiya_bus_cpp xiya_json_template xiya_json_write module_executor device)
+foreach(lib IN LISTS xbus_libraries)
     add_library(xbus::${lib} ALIAS ${lib})
 endforeach()
 
@@ -43,7 +50,7 @@ if(BUILD_TESTING)
     add_subdirectory(tests)
 endif()
 
-install(TARGETS xiya_bus xiya_bus_cpp cjson xiya_json_write xiya_json_template device
+install(TARGETS ${xbus_libraries} cjson
     EXPORT xbusTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(DIRECTORY core/bus/include/ core/json/include/ modules/include/
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp")

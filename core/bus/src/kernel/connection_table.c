@@ -1,4 +1,4 @@
-#include "../bus_internal.h"
+#include "connection.h"
 #include <assert.h>
 #include <string.h>
 
@@ -9,6 +9,7 @@ int xb_connections_full(const xb_connection_table *table) {
 /* 仅接入线程增加连接。预检容量之后，其余线程只能减少连接数。 */
 void xb_connections_add(xb_connection_table *table, xb_conn *c) {
     assert(!xb_connections_full(table));
+    c->connection_id = ++table->next_id;
     c->conn_slot = table->count;
     table->entries[table->count++] = c;
 }

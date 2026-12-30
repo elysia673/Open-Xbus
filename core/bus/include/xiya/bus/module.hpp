@@ -77,8 +77,20 @@ public:
     };
     Activity activity() const noexcept;
 
+    // One queue per endpoint. An accepted task must run exactly once, with
+    // an error instead of dispatch on expiry or cancellation. stop() drains
+    // all accepted work before the channel and its borrowed state are released.
+    struct Executor {
+        using Task = std::function<void(int code, uint32_t remaining_ms)>;
+        virtual ~Executor() = default;
+        virtual void start() = 0;
+        virtual int submit(Task task, uint32_t timeout_ms) = 0;
+        virtual void stop() noexcept = 0;
+    };
+
     struct Options {
         Options() {}
+        std::shared_ptr<Executor> executor; // ordinary RPC and notifications only
         std::string socket_path; // 空 = XIYA_SOCKET，再回落到 /tmp/xiya.sock
         bool ready_gate = false;
         bool no_watch = false;
@@ -89,6 +101,7 @@ public:
         std::function<void()> on_reconnect; // 重新注册成功后、放行业务回调前更新连接资源
         std::function<void()> on_stopping; // 唤醒阻塞中的业务任务
         std::function<void()> on_stop;     // worker 和流回调退出后释放资源
+        std::string probe_source; // 该客户端发起的探测 RPC 由宿主统计，不计入业务回调。
     };
 
     explicit Module(std::string name, Options options = {});

@@ -14,6 +14,7 @@
 /* 表只借用连接。增删、遍历和停机摘取均由 Broker 的 lock 串行化。 */
 struct xb_conn;
 typedef struct {
+    uint64_t next_id;
     struct xb_conn *entries[XB_CONNS_MAX];
     int count;
 } xb_connection_table;

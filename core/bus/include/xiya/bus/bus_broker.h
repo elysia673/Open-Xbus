@@ -97,6 +97,30 @@ xbus_broker *xbus_broker_create(void);
 /* 在 create 之后、listen 之前设置本地 I/O 线程总数，包含 serve 线程，默认 1。 */
 #define XBUS_BROKER_MAX_REACTORS 4
 xbus_code xbus_broker_set_reactors(xbus_broker *b, unsigned count);
+/* 只影响新连接。配置时机与 set_reactors 相同。 */
+typedef enum { XBUS_ROUND_ROBIN, XBUS_LEAST_CONNECTIONS } xbus_scheduler;
+xbus_code xbus_broker_set_scheduler(xbus_broker *b, xbus_scheduler policy);
+
+/* 宿主按模块地址指定下次注册的策略。零初始化保留旧行为，传 NULL 移除。
+ * reactor_plus_one 是首选事务分片编号加一，0 为自动。不会迁移 fd。 */
+#define XBUS_MODULE_PENDING_LIMIT 65536u
+#define XBUS_CALLER_RATE_LIMIT 1000000u
+#define XBUS_MODULE_STREAM_LIMIT 32u
+#define XBUS_MODULE_QUEUE_LIMIT (64u * 1024u * 1024u)
+typedef struct {
+    unsigned max_pending, max_queue_bytes, max_streams;
+    unsigned reactor_plus_one;
+    int disable_stream, disable_shared_memory;
+    unsigned max_pending_per_caller; /* 同一调用连接到本模块，跨分片合计 */
+    unsigned caller_rate, caller_burst; /* 每秒令牌数和桶深，省略桶深默认一秒 */
+    unsigned fair_quantum_bytes; /* 0 保持 FIFO，否则为 256..65536 */
+    unsigned control_weight; /* 启用公平队列时 open/close/start/stop 的权重，0 等同 1 */
+    unsigned queue_high_bytes, queue_low_bytes; /* 两者均为 0 时关闭水位控制 */
+} xbus_module_policy;
+/* 检查实际分片数和构建上限，不改变当前策略。 */
+xbus_code xbus_broker_check_module_policy(xbus_broker *b, const xbus_module_policy *policy);
+xbus_code xbus_broker_set_module_policy(xbus_broker *b, const char *name, const xbus_module_policy *policy);
+
 xbus_code xbus_broker_listen(xbus_broker *b, const char *socket_path);
 /* HTTP 接入: JSON 信封, bind_addr 形如 "127.0.0.1:0" (0=系统分配) */
 xbus_code xbus_broker_listen_http(xbus_broker *b, const char *bind_addr);

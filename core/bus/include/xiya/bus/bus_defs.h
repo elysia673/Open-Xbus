@@ -21,7 +21,7 @@ extern "C" {
 #define XBUS_PROTOCOL_VERSION 1u /* 握手帧里的协议版本 */
 
 /* 固定能力 verb 位 (主 op 值域封闭到 13 个 verb): 模块注册时必须声明自己支持的子集,
- * op 可携带非空子名 (如 execute.info), 按点号前的主 verb 校验能力位。
+ * op 可携带非空子名 (如 read.system), 按点号前的主 verb 校验能力位。
  * 0 = 无业务能力。Broker 内建的 state 查询不占用业务位。 */
 #define XBUS_VERB_OPEN   (1u << 0)
 #define XBUS_VERB_CLOSE  (1u << 1)
@@ -91,8 +91,9 @@ extern "C" {
  *             xbus_request 末尾追加同名字段, 支持目标模块侧的有界业务去重。 */
 /* 12 -> 13: xbus_message 增加流元数据，xbus_module 增加流处理函数。
  * xbus_broker_stats 包含额度调拨计数。升级时请重编全部调用方。
- * 13 -> 14: xbus_module 末尾追加可选 version；Broker 内建 state 查询。 */
-#define XBUS_ABI_VERSION 14u
+ * 13 -> 14: xbus_module 末尾追加可选 version；Broker 内建 state 查询。
+ * 14 -> 15: xbus_module_policy 追加调用方配额、公平调度与队列水位。 */
+#define XBUS_ABI_VERSION 15u
 unsigned xbus_abi_version(void);
 
 /* ---------- 句柄前置声明 (不透明, 定义在库内部) ---------- */

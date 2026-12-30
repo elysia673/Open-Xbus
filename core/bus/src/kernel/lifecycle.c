@@ -55,20 +55,20 @@ xbus_broker *xbus_broker_create(void) {
         free(b);
         return NULL;
     }
-    if (pthread_mutex_init(&b->http_health_lock, NULL)) {
+    if (pthread_mutex_init(&b->access_health_lock, NULL)) {
         xb_budget_destroy(&b->out_budget);
         free(b);
         return NULL;
     }
     if (pthread_mutex_init(&b->lock, NULL)) {
-        pthread_mutex_destroy(&b->http_health_lock);
+        pthread_mutex_destroy(&b->access_health_lock);
         xb_budget_destroy(&b->out_budget);
         free(b);
         return NULL;
     }
     if (pthread_rwlock_init(&b->access_rw, NULL)) {
         pthread_mutex_destroy(&b->lock);
-        pthread_mutex_destroy(&b->http_health_lock);
+        pthread_mutex_destroy(&b->access_health_lock);
         xb_budget_destroy(&b->out_budget);
         free(b);
         return NULL;
@@ -186,9 +186,10 @@ xbus_code xbus_broker_set_access(xbus_broker *b, xbus_access_fn fn, void *ctx) {
         atomic_store(&b->access_ctx, NULL);
         xbus_broker_set_access_health(b, 0, 0, 0);
         xbus_broker_set_watch_health(b, 0, 0, 0);
-        pthread_mutex_lock(&b->http_health_lock);
+        pthread_mutex_lock(&b->access_health_lock);
         b->http_health = (xb_http_health){0};
-        pthread_mutex_unlock(&b->http_health_lock);
+        b->access_meters = NULL;
+        pthread_mutex_unlock(&b->access_health_lock);
         pthread_mutex_unlock(&b->lock);
         /* 屏障: 先清指针 (新读者不会再调 hook), 再取写锁等在途调用离开。
          * **必须在释放 b->lock 之后取**: hook 内部可能取 b->lock, 反序就是 ABBA。
@@ -230,7 +231,7 @@ void xbus_broker_destroy(xbus_broker *b) {
     if (!atomic_load(&b->cleaned)) xb_lifecycle_cleanup(b);
     xb_hot_destroy(b->hot);
     pthread_rwlock_destroy(&b->access_rw);
-    pthread_mutex_destroy(&b->http_health_lock);
+    pthread_mutex_destroy(&b->access_health_lock);
     xb_budget_destroy(&b->out_budget);
     pthread_mutex_destroy(&b->lock);
     free(b);

@@ -13,13 +13,19 @@ static void address_message(xb_conn *from, xb_conn *to, xbus_message *msg) {
 xbus_code xb_forward_to(xb_conn *from, xb_conn *to, xbus_message *msg, long long deadline,
                             const xb_field_view *body) {
     address_message(from, to, msg);
-    return xb_conn_forward(to, msg, deadline, body);
+    return xb_conn_forward(to, from->connection_id, msg, deadline, body);
 }
 
 static void finish_reply(xb_reactor *r, uint32_t mid, xbus_message *msg, const xb_field_view *body) {
     xb_pending *p = xb_pending_get(r, msg->req_id);
     xbus_code rc = XBUS_ERR_UNAVAILABLE;
     if (p && mid && p->target && p->target->mid == mid) {
+        if (p->target->owner != r) ++r->stats.cross_replies;
+        if (p->sampled_at_us && !p->stream) {
+            uint64_t elapsed = xb_sample_us() - p->sampled_at_us;
+            unsigned bucket = elapsed <= 1 ? 0 : 64u - __builtin_clzll(elapsed - 1);
+            if (bucket < XB_LATENCY_BUCKETS) ++r->stats.latency[bucket];
+        }
         msg->req_id = p->caller_id;
         if (p->stream) {
             xb_stream_route_fail(p, p->target, msg->error_code ? msg->error_code : XBUS_ERR_PROTOCOL);
@@ -28,7 +34,7 @@ static void finish_reply(xb_reactor *r, uint32_t mid, xbus_message *msg, const x
             rc = xb_forward_to(p->target, p->caller, msg, 0, body);
             XB_TRACE_REPLY(r, p, msg, body->len, rc);
         }
-        xb_pending_erase(r, (size_t)(p - r->pending));
+        xb_pending_del(r, p->key);
     }
     if (rc != XBUS_OK) atomic_fetch_add_explicit(&xb_local_stats(r->broker)->drops, 1, memory_order_relaxed);
 }

@@ -47,6 +47,7 @@ void xb_stream_route_fail(const xb_pending *p, xb_conn *except, int code) {
 
 void xb_stream_unbind(xb_pending *p) {
     p->expire_at = p->stream->expires;
+    xb_quota_return(&p->target->streams_used, p->target->policy.max_streams);
     free(p->stream);
     p->stream = NULL;
     if (!p->caller->async_routes) atomic_store(&p->caller->stream_gid, 0);
@@ -62,11 +63,18 @@ xbus_code xb_flow_bind(xb_pending *p, const xbus_message *open, int reply) {
     if (!p || !p->caller || !p->target || p->caller->mid ||
         !(p->caller->feat & p->target->feat & p->caller->peer_feat & p->target->peer_feat & XBUS_FEAT_STREAM))
         return XBUS_ERR_NOT_SUPPORTED;
+    if (p->stream) return XBUS_ERR_INVALID_STATE;
+    unsigned limit = p->target->policy.max_streams;
+    if (!xb_quota_take(&p->target->streams_used, limit)) return XBUS_ERR_UNAVAILABLE;
     xb_stream_route *stream = malloc(sizeof *stream);
-    if (!stream) return XBUS_ERR_INTERNAL;
+    if (!stream) {
+        xb_quota_return(&p->target->streams_used, limit);
+        return XBUS_ERR_INTERNAL;
+    }
     uint_fast64_t idle = 0;
     if (!p->caller->async_routes &&
         !atomic_compare_exchange_strong(&p->caller->stream_gid, &idle, p->key)) {
+        xb_quota_return(&p->target->streams_used, limit);
         free(stream);
         return XBUS_ERR_INVALID_STATE;
     }
@@ -102,7 +110,8 @@ void xb_flow_route(xbus_broker *b, xb_conn *c, xbus_message *m) {
             atomic_fetch_add_explicit(&xb_local_stats(b)->errors, 1, memory_order_relaxed);
             stream_error(c, gid, XBUS_ERR_CLOSED);
         }
-        goto done;
+        xb_route_leave(r);
+        return;
     }
     xb_conn *to = dir ? p->caller : p->target;
     xbus_code rc = XBUS_ERR_PROTOCOL;
@@ -149,7 +158,9 @@ fail:
     xb_stream_route_fail(p, NULL, rc);
 erase:
     xb_pending_del(r, gid);
+    xb_route_leave(r);
+    return;
 done:
-    if (p && p->used) xb_pending_arm(r, p);
+    xb_pending_arm(r, p);
     xb_route_leave(r);
 }

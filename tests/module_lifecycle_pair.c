@@ -22,7 +22,15 @@ int lifecycle_pair(xbus_broker *broker) {
 }
 
 void lifecycle_prepare(xbus_broker *broker) {
+    /* 在 serve 启动前创建的连接先闲置于夹具中，后续用例才交给客户端。
+     * 插桩构建下排在末尾的连接可能等待超过 5 秒，按整项测试时限预留。
+     * 实际调用方仍使用原握手预算，运行时 accept 的连接不受影响。 */
+    int first = broker->connections.count;
     for (int i = 0; i < peer_count; ++i) peers[i] = lifecycle_pair(broker);
+    if (broker->connections.count != first + peer_count) abort();
+    long long until = xb_now_ms() + 20000;
+    for (int i = first; i < broker->connections.count; ++i)
+        broker->connections.entries[i]->open_until = until;
 }
 
 int lifecycle_connections(void) { return atomic_load(&next_peer); }

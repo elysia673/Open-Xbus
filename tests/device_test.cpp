@@ -174,13 +174,13 @@ int main() {
                 xbus_message_init(&req);
                 xbus_message_init(&rep);
                 const std::string body = "{\"target\":\"module\",\"name\":\"device\"}";
-                /* ops 表精确等于 ["read","execute.info"], 顺序即 method_id */
+                /* ops 表精确等于 ["read","read.system"], 顺序即 method_id */
                 check(xbus_message_request(&req, "bus", "read", body.c_str()) == XBUS_OK &&
                           xbus_channel_call(cli, &req, 2000, &rep) == XBUS_OK &&
                           rep.error_code == 0 && rep.body != nullptr &&
                           strstr(rep.body, "\"mid\":") != nullptr &&
-                          strstr(rep.body, "\"verbs\":1028") != nullptr &&
-                          strstr(rep.body, "\"ops\":[\"read\",\"execute.info\"]") != nullptr,
+                          strstr(rep.body, "\"verbs\":4") != nullptr &&
+                          strstr(rep.body, "\"ops\":[\"read\",\"read.system\"]") != nullptr,
                       "bus: device 的 ops 表可在 bus.read{target:module} 内省");
                 xbus_message_free(&req);
                 xbus_message_free(&rep);
@@ -212,7 +212,7 @@ int main() {
             {
                 xbus_message rep;
 #if defined(__linux__)
-                check(call("execute.info", R"({"v":1})", &rep) == XBUS_OK && rep.error_code == 0 &&
+                check(call("read.system", R"({"v":1})", &rep) == XBUS_OK && rep.error_code == 0 &&
                           rep.body != nullptr && strstr(rep.body, "\"hostname\":\"") != nullptr &&
                           strstr(rep.body, "\"os_version\":\"") != nullptr &&
                           strstr(rep.body, "\"kernel_version\":\"") != nullptr &&
@@ -225,11 +225,11 @@ int main() {
                           strstr(rep.body, "\"disk_percent\":") != nullptr &&
                           strstr(rep.body, "\"disk_used_bytes\":") != nullptr &&
                           strstr(rep.body, "\"disk_total_bytes\":") != nullptr,
-                      "bus: execute.info 返回系统信息、用量摘要和原始数值");
+                      "bus: read.system 返回系统信息、用量摘要和原始数值");
 #else
-                check(call("execute.info", R"({"v":1})", &rep) == XBUS_OK &&
+                check(call("read.system", R"({"v":1})", &rep) == XBUS_OK &&
                           rep.error_code == XBUS_ERR_UNAVAILABLE,
-                      "bus: 非 Linux 的 execute.info 返回 UNAVAILABLE");
+                      "bus: 非 Linux 的 read.system 返回 UNAVAILABLE");
 #endif
                 xbus_message_free(&rep);
             }

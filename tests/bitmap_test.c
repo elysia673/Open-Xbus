@@ -31,7 +31,7 @@ int main(void) {
     CHECK(r.pending[0].used && !r.pending[63].used && r.pending[1].used);
     xb_pending_expire(&r, now + 60100);
     CHECK(!r.pending[0].used);
-    for (size_t i = r.slots.capacity; i; --i) xb_pending_erase(&r, i - 1);
+    for (size_t i = r.slots.capacity; i; --i) xb_pending_del(&r, r.pending[i - 1].key);
     CHECK(!r.slots.live && r.slots.free.root && xb_bitmap_contains(&r.slots.free, 0));
     for (unsigned i = 0; i < XB_WHEEL_BUCKETS; ++i) CHECK(!r.wheel.heads[i]);
     free(r.pending);

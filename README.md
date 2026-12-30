@@ -1,10 +1,10 @@
 # xbus
 
-xbus 是面向 Linux 和 macOS 的本地消息总线。这个目录可以独立构建，包含 C Broker、C/C++ 客户端与模块 SDK，以及可运行的 Device 模块。保留原有的 `xiya` 头文件路径和命名空间。
+xbus 是面向 Linux 和 macOS 的本地消息总线。这个目录可以独立构建，包含 C Broker、C/C++ 客户端与模块 SDK、独立的 Go 和 Rust SDK，以及可运行的 Device 模块。保留原有的 `xiya` 头文件路径和命名空间。
 
 ## 快速开始
 
-需要 CMake 3.20 或更高版本、C11、C++17 和 POSIX 线程。cJSON 随源码提供，构建不下载依赖。
+需要 CMake 3.20 或更高版本、C11、C++17 和 POSIX 线程。cJSON 随源码提供，默认构建不下载依赖。Go 和 Rust 工具链仅用于各自的 SDK。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -24,12 +24,20 @@ mkdir -p -m 700 build/run
 ```sh
 ./build/xbus-read build/run/device.sock
 # Linux 还可查询系统信息
-./build/xbus-read build/run/device.sock execute.info
+./build/xbus-read build/run/device.sock read.system
 ```
 
-`read` 读取设备文件，并补充端口、IP 地址和已注册模块。示例文件中的设备名为 `demo-01`。两个操作均要求请求体包含版本，例如 `{"v":1}`。Linux 上的 `execute.info` 返回主机、系统、内存和磁盘信息。
+`read` 读取设备文件，并补充端口、IP 地址和已注册模块。示例文件中的设备名为 `demo-01`。两个操作均要求请求体包含版本，例如 `{"v":1}`。Linux 上的 `read.system` 返回主机、系统、内存和磁盘信息。
 
 示例默认关闭 UDP 发现。添加 `--discover` 后，Device 在 UDP 54001 端口响应局域网发现请求。应答会包含设备文件中的自定义字段和本机信息。请使用专门用于公开展示的配置文件，避免放入凭据或内部数据。
+
+## 升级说明
+
+- C 接口 ABI 更新至 15，升级时请一并重新编译 Broker、客户端和模块。Unix 套接字握手协议仍为 v1。
+- Device 的系统信息查询从 `execute.info` 改为 `read.system`，原有的 `read` 保持不变。
+- Broker 支持按连接数选择 Reactor、按调用方限流、公平队列和高低水位背压。默认配置继续使用轮询和 FIFO。详见[调度与资源策略](docs/kernel-policy.md)。
+- C++ 模块可用 `ModuleExecutor` 为不同模块分配独立队列并共享工作线程。调用 `set_probe_source` 后，指定来源的普通探测请求不计入业务回调次数，默认统计全部请求。
+- [Go 和 Rust SDK](sdk/README.md) 支持模块互调、通知、双向流和[多路复用](sdk/mux.md)。可直接用上面的 Broker 运行两个 Echo 示例。
 
 ## 目录与接口
 
@@ -41,6 +49,8 @@ mkdir -p -m 700 build/run
 | [modules](modules) | Device、UDP 发现、版本分发和必要的模块接口 |
 | [examples/device](examples/device) | 本地服务和读取客户端 |
 | [examples/module_sdk](examples/module_sdk) | 使用已安装 SDK 的独立 Echo 工程 |
+| [sdk/go](sdk/go) | Go 模块与客户端，使用标准库 |
+| [sdk/rust](sdk/rust) | Rust 模块与客户端，使用 serde_json 和 libc |
 | [tests](tests) | 回归测试和手动压测 |
 
 保留 C 接入钩子。HTTP、MQTT 等协议网关、Web 控制台和产品级宿主均不在本目录内。Trace 提供事件订阅接口，持久化 Recorder 由使用者另行接入。
@@ -61,6 +71,8 @@ cmake --build build-echo
 find_package(xbus 2.4 CONFIG REQUIRED COMPONENTS Device)
 target_link_libraries(my_app PRIVATE xbus::device)
 ```
+
+需要共享线程池时，链接 `xbus::module_executor`，包含 `<xiya/biz/xiya/module_executor.hpp>`。在派生的 `ModuleService` 中调用 `set_executor(pool.make_queue({ModuleExecution::Mode::Shared, 1, 64}))`，然后再打开模块。这里的 `pool` 是 `xiya::biz::xiya::ModuleExecutor`，`ModuleExecution` 在同一命名空间下。关闭所有使用该池的模块后再销毁池。
 
 ## 构建选项
 

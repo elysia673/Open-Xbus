@@ -15,15 +15,7 @@
 
 static int parse_host_port(const char *text, struct sockaddr_in *addr);
 
-/* ----------- HTTP/UDP 接入: broker 只 accept/recvfrom, 协议解析全归注册的钩子 -----------
- * 这里曾经有一份完整的 C 版信封实现 (find_ci / http_read_body / access_http_status /
- * access_reply_json / bus_exchange), 与 C++ 网关的 gateway::exchange 是同一职责的两份代码。
- * 而它存在的理由 —— "HTTP 与 UDP 的 JSON 信封一致, 写一份共用函数给两个 accept 循环调" ——
- * 网关已经原样满足了 (gateway::exchange 同时服务 handle_http 与 hook 的 UDP 分支)。
- * 留着的代价是协议特性只进了一半: HTTPS / timeout_ms 预算 / 锚定 header 解析 /
- * 超大 body 回 413 都只加进 C++ 那份, C 这份静悄悄地缺, 且每个后续信封改动都要做两遍。
- * 现在 listen_http/listen_udp 要求先注册钩子,
- * "传输开着但没有协议层"这个状态在 API 层就不可能存在。 */
+/* HTTP/UDP 监听只负责收包和移交。注册方解析协议并管理异步工作。 */
 
 /* 接入层已注销 (gateway::stop()) 或注册方拒绝接管时的错误信封。返回写入长度。
  * code 用 CLOSED 而不是 UNAVAILABLE: 网关队列满时回的是 UNAVAILABLE ("忙, 可重试"),
@@ -186,18 +178,18 @@ xbus_code xbus_broker_listen_http(xbus_broker *b, const char *bind_addr) {
 
 /* UDP 回包统一走这里。sendto 的返回值以前被丢掉: 回包超过数据报上限 (EMSGSIZE)
  * 或分片丢失时调用方只能干等收包窗口超时。现在超限时补一个装得下的错误信封。 */
-static void udp_send_reply(xbus_broker *b, const char *data, size_t len,
-                           const struct sockaddr *peer, socklen_t peer_len) {
+void xb_udp_send_reply(int fd, const char *data, size_t len,
+                           const struct sockaddr *peer, size_t peer_len) {
     ssize_t sent;
     if (data == NULL || len == 0) return;
-    sent = sendto(atomic_load(&b->udp_fd), data, len, 0, peer, peer_len);
+    sent = sendto(fd, data, len, MSG_DONTWAIT, peer, (socklen_t)peer_len);
     if (sent >= 0 || errno != EMSGSIZE) return;
     /* 回包超过数据报上限: 补一个装得下的错误信封 (code -6 = XBUS_ERR_TOO_LARGE)。
      * 固定字面量, 必然装得下; 不再走已删除的 access_reply_json。 */
     {
         static const char kTooLarge[] =
             "{\"status\":false,\"code\":-6,\"data\":{\"reason\":\"reply too large\"}}";
-        (void)sendto(atomic_load(&b->udp_fd), kTooLarge, sizeof(kTooLarge) - 1, 0, peer, peer_len);
+        (void)sendto(fd, kTooLarge, sizeof(kTooLarge) - 1, MSG_DONTWAIT, peer, (socklen_t)peer_len);
     }
 }
 
@@ -220,7 +212,7 @@ static void *udp_accept_main(void *arg) {
                      (struct sockaddr *)&from, &fromlen);
         if (n <= 0) continue;
         buf[n] = '\0';
-        /* 接入钩子: 数据报字节 + peer 交给注册方, 回复由 broker sendto。
+        /* 接入钩子: 数据报字节 + peer 交给注册方, 仅同步回复由 broker sendto。
          * fn/ctx 各只原子读一次且要求都非空: 注销 set_access(b,NULL,NULL) 可能与本循环并发。 */
         xbus_access_request areq;
         xbus_access_reply arep;
@@ -235,7 +227,7 @@ static void *udp_accept_main(void *arg) {
             void *actx = atomic_load(&b->access_ctx);
             if (afn != NULL && actx != NULL) {
                 areq.transport = XBUS_ACCESS_UDP;
-                areq.fd = -1;
+                areq.fd = pfd.fd;
                 areq.peer = (const struct sockaddr *)&from;
                 areq.peer_len = (size_t)fromlen;
                 areq.data = buf;
@@ -245,7 +237,7 @@ static void *udp_accept_main(void *arg) {
         }
         pthread_rwlock_unlock(&b->access_rw);
         if (udp_taken) {
-            udp_send_reply(b, arep.data, arep.data_len, (struct sockaddr *)&from, fromlen);
+            xb_udp_send_reply(pfd.fd, arep.data, arep.data_len, (struct sockaddr *)&from, fromlen);
             free(arep.data);
             continue;
         }
@@ -256,7 +248,7 @@ static void *udp_accept_main(void *arg) {
             char detached[160];
             const int dn = access_detached_envelope(detached, sizeof(detached));
             if (dn > 0 && (size_t)dn < sizeof(detached)) {
-                udp_send_reply(b, detached, (size_t)dn,
+                xb_udp_send_reply(pfd.fd, detached, (size_t)dn,
                                (const struct sockaddr *)&from, fromlen);
             }
         }

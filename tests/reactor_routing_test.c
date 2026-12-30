@@ -6,6 +6,11 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#elif defined(__linux__)
+#include <dirent.h>
+#endif
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
@@ -74,9 +79,83 @@ static void check_inflight(xbus_broker *b, unsigned expected) {
     registry_unlock(b);
 }
 
-int main(void) {
+#ifdef __linux__
+static int entries(const char *path) {
+    DIR *dir = opendir(path);
+    if (!dir) return -1;
+    int n = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir))) if (entry->d_name[0] != '.') ++n;
+    closedir(dir);
+    return n;
+}
+#endif
+
+static void sample(xbus_broker *b, unsigned round) {
+    long long rss = -1;
+    int fds = -1, threads = -1;
+#ifdef __APPLE__
+    struct proc_taskinfo task;
+    if (proc_pidinfo(getpid(), PROC_PIDTASKINFO, 0, &task, sizeof task) == sizeof task) {
+        rss = task.pti_resident_size;
+        threads = task.pti_threadnum;
+    }
+    struct proc_fdinfo files[512];
+    fds = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, files, sizeof files) / (int)sizeof files[0];
+#elif defined(__linux__)
+    FILE *fp = fopen("/proc/self/statm", "r");
+    if (fp) {
+        if (fscanf(fp, "%*s %lld", &rss) == 1) rss *= sysconf(_SC_PAGESIZE);
+        fclose(fp);
+    }
+    fds = entries("/proc/self/fd") - 1;
+    threads = entries("/proc/self/task");
+#endif
+    xbus_broker_stats stats;
+    CHECK(!xbus_broker_stats_get(b, &stats) && !stats.pending && stats.modules == 1);
+    printf("%u,%lld,%d,%d,%llu,%zu\n", round, rss, fds, threads,
+           (unsigned long long)stats.pending, xb_out_backlog_bytes(b));
+    fflush(stdout);
+}
+
+static void test_policy(xbus_broker *b, xb_reader *mod, xb_reader *a, xb_reader *z, int seconds) {
+    xbus_module_policy policy = {.max_pending = 1, .reactor_plus_one = 3, .disable_stream = 1};
+    CHECK(xbus_broker_set_module_policy(b, "device", &policy) == XBUS_OK);
+    puts("round,rss_bytes,fds,threads,pending,backlog_bytes");
+    long long start = xb_now_ms(), report = start + 10000;
+    unsigned n = 0;
+    sample(b, n);
+    do {
+        send_msg(a, XBUS_REQUEST, 800);
+        uint64_t old = receive(mod, XBUS_REQUEST, 0);
+        close(mod->fd);
+        CHECK(receive(a, XBUS_REPLY, XBUS_ERR_UNAVAILABLE) == 800);
+        connect_peer(mod, "module", "device");
+        send_msg(a, XBUS_REQUEST, 801);
+        uint64_t key = receive(mod, XBUS_REQUEST, 0);
+        CHECK(key != old && xb_ticket_owner(key) == 2);
+        send_msg(z, XBUS_REQUEST, 802);
+        CHECK(receive(z, XBUS_REPLY, XBUS_ERR_UNAVAILABLE) == 802);
+        send_msg(mod, XBUS_REPLY, old);
+        send_msg(mod, XBUS_REPLY, key);
+        send_msg(mod, XBUS_REPLY, key);
+        CHECK(receive(a, XBUS_REPLY, 0) == 801);
+        ++n;
+        if (xb_now_ms() >= report) {
+            sample(b, n);
+            report += 10000;
+        }
+    } while (n < 12 || xb_now_ms() - start < 1000LL * seconds);
+    sample(b, n);
+    CHECK(xbus_broker_set_module_policy(b, "device", NULL) == XBUS_OK);
+}
+
+int main(int argc, char **argv) {
+    int seconds = argc == 3 ? atoi(argv[2]) : 0;
+    CHECK(seconds >= 0 && seconds <= 604800);
     xbus_broker *b = xbus_broker_create();
     CHECK(b && xbus_broker_set_reactors(b, 3) == XBUS_OK);
+    if (argc > 1) CHECK(xbus_broker_set_scheduler(b, XBUS_LEAST_CONNECTIONS) == XBUS_OK);
     size_t total = 0;
     for (unsigned i = 0; i < 3; ++i) {
         total += b->reactors[i].slots.capacity;
@@ -126,13 +205,17 @@ int main(void) {
     /* 首个模块在分片 0，两个调用方在 1 和 2。请求统计归执行线程，和 pending 落点无关。 */
     CHECK(atomic_load(&b->counters[1].requests) == 32 * 9 + 1);
     CHECK(atomic_load(&b->counters[2].requests) == 32 + 2);
+    if (argc > 1) test_policy(b, &mod, &a, &z, seconds);
     xbus_broker_stop(b);
     pthread_join(loop, NULL);
     CHECK(!xb_out_backlog_bytes(b) && !b->connections.count);
     xbus_broker_stats final;
     CHECK(!xbus_broker_stats_get(b, &final));
-    CHECK(final.requests == 32 * 10 + 3 && final.replies == 32 * 9 + 1);
-    CHECK(final.errors == 32 + 2 && !final.drops && !final.pending);
+    if (argc == 1) {
+        CHECK(final.requests == 32 * 10 + 3 && final.replies == 32 * 9 + 1);
+        CHECK(final.errors == 32 + 2 && !final.drops);
+    } else CHECK(final.drops >= 23);
+    CHECK(!final.pending);
     close(mod.fd);
     close(a.fd);
     close(z.fd);

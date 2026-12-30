@@ -6,6 +6,7 @@
 enum { XB_WHEEL_BUCKETS = 256, XB_WHEEL_TICK_MS = 100 };
 typedef struct {
     long long tick;
+    unsigned cursor; /* 分批扫描的下一个槽号加一，移除或重新挂载时同步推进 */
     unsigned heads[XB_WHEEL_BUCKETS]; /* 槽号加一，0 表示空链 */
 } xb_timer_wheel;
 

@@ -5,6 +5,71 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef struct {
+    unsigned count;
+    xbus_scheduler scheduler;
+    uint64_t pressure_on, pressure_off, pressure_rejected;
+    struct {
+        unsigned pending, capacity, conns;
+        xb_shard_stats stats;
+    } rows[XBUS_BROKER_MAX_REACTORS];
+} kernel_snapshot;
+
+static int snapshot_stats(const xbus_broker *, xbus_broker_stats *, kernel_snapshot *);
+
+static uint64_t percentile(const uint64_t *buckets, uint64_t n, unsigned pct) {
+    if (!n) return 0;
+    uint64_t rank = (n / 100) * pct + ((n % 100) * pct + 99) / 100;
+    for (unsigned i = 0; i < XB_LATENCY_BUCKETS; ++i) {
+        if (rank <= buckets[i]) return UINT64_C(1) << i;
+        rank -= buckets[i];
+    }
+    return 0;
+}
+
+/* 在恢复分片后汇总直方图并编码。 */
+static void add_kernel_stats(const kernel_snapshot *s, cJSON *data) {
+    cJSON *obj = cJSON_AddObjectToObject(data, "kernel");
+    if (!obj) return;
+    cJSON_AddStringToObject(obj, "scheduler",
+        s->scheduler == XBUS_LEAST_CONNECTIONS ? "least_connections" : "round_robin");
+    cJSON_AddNumberToObject(obj, "queue_budget_bytes", XB_OUT_GLOBAL_MAX_BYTES);
+    cJSON_AddNumberToObject(obj, "pressure_on", (double)s->pressure_on);
+    cJSON_AddNumberToObject(obj, "pressure_off", (double)s->pressure_off);
+    cJSON_AddNumberToObject(obj, "pressure_rejected", (double)s->pressure_rejected);
+    cJSON_AddNumberToObject(obj, "slot_bytes", sizeof(xb_pending));
+    cJSON *rows = cJSON_AddArrayToObject(obj, "reactors");
+    if (!rows) return;
+    uint64_t buckets[XB_LATENCY_BUCKETS] = {0}, n = 0;
+    for (unsigned i = 0; i < s->count; ++i) {
+        const xb_shard_stats *v = &s->rows[i].stats;
+        cJSON *row = cJSON_CreateObject();
+        if (!row || !cJSON_AddItemToArray(rows, row)) { cJSON_Delete(row); return; }
+        cJSON_AddNumberToObject(row, "index", i);
+        cJSON_AddNumberToObject(row, "connections", s->rows[i].conns);
+        cJSON_AddNumberToObject(row, "pending", s->rows[i].pending);
+        cJSON_AddNumberToObject(row, "capacity", s->rows[i].capacity);
+        cJSON_AddNumberToObject(row, "issued", (double)v->issued);
+        cJSON_AddNumberToObject(row, "expired", (double)v->expired);
+        cJSON_AddNumberToObject(row, "cancelled", (double)v->cancelled);
+        cJSON_AddNumberToObject(row, "disconnected", (double)v->disconnected);
+        cJSON_AddNumberToObject(row, "rejected", (double)v->rejected);
+        cJSON_AddNumberToObject(row, "rate_rejected", (double)v->rate_rejected);
+        cJSON_AddNumberToObject(row, "caller_rejected", (double)v->caller_rejected);
+        cJSON_AddNumberToObject(row, "module_rejected", (double)v->module_rejected);
+        cJSON_AddNumberToObject(row, "queue_expired", (double)v->queue_expired);
+        cJSON_AddNumberToObject(row, "cross_replies", (double)v->cross_replies);
+        for (unsigned j = 0; j < XB_LATENCY_BUCKETS; ++j) {
+            buckets[j] += v->latency[j];
+            n += v->latency[j];
+        }
+    }
+    cJSON_AddNumberToObject(obj, "samples", (double)n);
+    cJSON_AddNumberToObject(obj, "p50_us", (double)percentile(buckets, n, 50));
+    cJSON_AddNumberToObject(obj, "p95_us", (double)percentile(buckets, n, 95));
+    cJSON_AddNumberToObject(obj, "p99_us", (double)percentile(buckets, n, 99));
+}
+
 static void add_cache_stats(xbus_broker *b, cJSON *routing) {
     xbus_json_cache_stats rows[XB_MODULES_MAX];
     size_t budget = 0, count = xb_cache_snapshot(b, rows, sizeof rows / sizeof rows[0], &budget);
@@ -90,16 +155,81 @@ void xb_watch_emit_locked(xbus_broker *b, const char *event, const xb_conn *mod)
     cJSON_Delete(body);
 }
 
+struct xb_protocol_meter {
+    struct xb_protocol_meter *next;
+    char name[25];
+    atomic_uint_fast64_t requests, failed, timed_out, stream_opens, queued, rejected;
+};
+
+xb_protocol_meter *xb_meter_create(const char *name) {
+    xb_protocol_meter *m = calloc(1, sizeof(*m));
+    if (!m) return NULL;
+    snprintf(m->name, sizeof(m->name), "%s", name);
+    atomic_init(&m->requests, 0);
+    atomic_init(&m->failed, 0);
+    atomic_init(&m->timed_out, 0);
+    atomic_init(&m->stream_opens, 0);
+    atomic_init(&m->queued, 0);
+    atomic_init(&m->rejected, 0);
+    return m;
+}
+
+void xb_meter_attach(xbus_broker *b, xb_protocol_meter *meter) {
+    pthread_mutex_lock(&b->access_health_lock);
+    meter->next = b->access_meters;
+    b->access_meters = meter;
+    pthread_mutex_unlock(&b->access_health_lock);
+}
+
+void xb_meter_free(xb_protocol_meter *m) { free(m); }
+
+void xb_meter_record(xb_protocol_meter *m, int code, int stream) {
+    atomic_fetch_add_explicit(&m->requests, 1, memory_order_relaxed);
+    if (code) atomic_fetch_add_explicit(&m->failed, 1, memory_order_relaxed);
+    if (code == XBUS_ERR_TIMEOUT) atomic_fetch_add_explicit(&m->timed_out, 1, memory_order_relaxed);
+    if (stream) atomic_fetch_add_explicit(&m->stream_opens, 1, memory_order_relaxed);
+}
+
+void xb_meter_queue(xb_protocol_meter *m, uint64_t depth, uint64_t rejected) {
+    atomic_store_explicit(&m->queued, depth, memory_order_relaxed);
+    atomic_store_explicit(&m->rejected, rejected, memory_order_relaxed);
+}
+
+xb_protocol_stats xb_meter_snapshot(const xb_protocol_meter *m) {
+    return (xb_protocol_stats){
+        atomic_load(&m->requests), atomic_load(&m->failed), atomic_load(&m->timed_out),
+        atomic_load(&m->stream_opens), atomic_load(&m->queued), atomic_load(&m->rejected)
+    };
+}
+
+static void add_access_health(xbus_broker *b, cJSON *data) {
+    cJSON *protocols = cJSON_AddObjectToObject(data, "access");
+    if (!protocols) return;
+    pthread_mutex_lock(&b->access_health_lock);
+    for (const xb_protocol_meter *m = b->access_meters; m; m = m->next) {
+        cJSON *row = cJSON_AddObjectToObject(protocols, m->name);
+        if (!row) break;
+        const xb_protocol_stats s = xb_meter_snapshot(m);
+        cJSON_AddNumberToObject(row, "requests", (double)s.requests);
+        cJSON_AddNumberToObject(row, "failed", (double)s.failed);
+        cJSON_AddNumberToObject(row, "timed_out", (double)s.timed_out);
+        cJSON_AddNumberToObject(row, "stream_opens", (double)s.stream_opens);
+        cJSON_AddNumberToObject(row, "queued", (double)s.queued);
+        cJSON_AddNumberToObject(row, "rejected", (double)s.rejected);
+    }
+    pthread_mutex_unlock(&b->access_health_lock);
+}
+
 void xb_publish_http_health(xbus_broker *b, const void *owner, const xb_http_health *snapshot) {
-    pthread_mutex_lock(&b->http_health_lock);
+    pthread_mutex_lock(&b->access_health_lock);
     if (atomic_load(&b->access_ctx) == owner) b->http_health = *snapshot;
-    pthread_mutex_unlock(&b->http_health_lock);
+    pthread_mutex_unlock(&b->access_health_lock);
 }
 
 static void add_http_health(xbus_broker *b, cJSON *data) {
-    pthread_mutex_lock(&b->http_health_lock);
+    pthread_mutex_lock(&b->access_health_lock);
     const xb_http_health h = b->http_health;
-    pthread_mutex_unlock(&b->http_health_lock);
+    pthread_mutex_unlock(&b->access_health_lock);
     if (!h.workers || atomic_load(&b->http_fd) < 0) {
         cJSON_AddNullToObject(data, "http");
         return;
@@ -160,9 +290,9 @@ static xb_query_kind parse_query(const xbus_message *msg, char name[XB_NAME_MAX 
 
 /* 保留模块 "bus": broker 自答内省查询, 让数值寻址对普通客户端可发现。
  * op 值域封闭到固定 verb 集, 业务对象由 body.target 指定:
- *   read {"target":"module","name":X} -> {"mid":M,"verbs":V,"ops":[...],"auth_identity":S?} (无模块 -> NO_TARGET)
+ *   read {"target":"module","name":X} -> {"mid":M,"verbs":V,"ops":[...],"proxy":B,"contract":C?,"auth_identity":S?}
  *   read {"target":"stats"}           -> xbus_broker_stats 的 JSON 形式 (conns/modules/pending/...)
- *   list                               -> {"modules":[{"name":..,"mid":..,"proxy":..,"auth_identity":S?}, ...]}
+ *   list                               -> {"modules":[{"name":..,"mid":..,"proxy":..,"has_contract":true?,"auth_identity":S?}, ...]}
  *   subscribe                          -> {"gen":G,"modules":[{name,mid,ready},...]}, 并订阅注册表变更
  *   unsubscribe                        -> {} 退订
  * 其它 verb -> NOT_SUPPORTED; read 的 target 缺失/未知 -> INVALID_ARG。
@@ -178,6 +308,7 @@ void xb_observe_bus(xbus_broker *b, xb_conn *c, const xbus_message *msg) {
     uint64_t snap_mids[XB_MODULES_MAX];
     uint32_t snap_mod_verbs[XB_MODULES_MAX];
     int snap_proxy[XB_MODULES_MAX];
+    int snap_contract_present[XB_MODULES_MAX];
     char want[XB_NAME_MAX + 1];
     uint64_t snap_mid = 0;
     uint64_t snap_gen = 0;
@@ -204,6 +335,7 @@ void xb_observe_bus(xbus_broker *b, xb_conn *c, const xbus_message *msg) {
         if (t != NULL) {
             found = 1;
             snap_mid = t->mid;
+            snap_proxy[0] = t->no_watch;
             snap_verbs = t->verbs;
             snap_n = t->op_count;
             for (i = 0; i < snap_n; ++i) memcpy(snap_ops[i], t->ops[i], XB_NAME_MAX + 1);
@@ -218,6 +350,7 @@ void xb_observe_bus(xbus_broker *b, xb_conn *c, const xbus_message *msg) {
             snap_mids[i] = b->modules.entries[i]->mid;
             snap_mod_verbs[i] = b->modules.entries[i]->verbs;
             snap_proxy[i] = b->modules.entries[i]->no_watch;
+            snap_contract_present[i] = b->modules.entries[i]->contract_json != NULL;
             snprintf(snap_identities[i], sizeof(snap_identities[i]), "%s",
                      b->modules.entries[i]->auth_identity);
         }
@@ -259,6 +392,8 @@ void xb_observe_bus(xbus_broker *b, xb_conn *c, const xbus_message *msg) {
             }
             if (xc == XJSON_OK && snap_contract[0] != '\0')
                 xc = xjson_key_raw_trusted(w, "contract", snap_contract);
+            if (xc == XJSON_OK)
+                xc = xjson_key_bool(w, "proxy", snap_proxy[0]);
             if (xc == XJSON_OK && snap_identities[0][0] != '\0')
                 xc = xjson_key_string(w, "auth_identity", snap_identities[0]);
             if (xc == XJSON_OK) xc = xjson_object_end(w);
@@ -278,13 +413,15 @@ void xb_observe_bus(xbus_broker *b, xb_conn *c, const xbus_message *msg) {
             code = XBUS_ERR_INVALID_ARG;
         } else if (mode == QUERY_STATS) {
             xbus_broker_stats st;
-            if (xbus_broker_stats_get(b, &st) != XBUS_OK) {
+            kernel_snapshot kernel = {0};
+            if (snapshot_stats(b, &st, &kernel) != XBUS_OK) {
                 code = XBUS_ERR_INTERNAL;
             } else {
                 cJSON_AddNumberToObject(data, "conns", (double)st.conns);
                 cJSON_AddNumberToObject(data, "modules", (double)st.modules);
                 cJSON_AddNumberToObject(data, "pending", (double)st.pending);
                 add_route_stats(b, data);
+                add_kernel_stats(&kernel, data);
                 cJSON_AddNumberToObject(data, "requests", (double)st.requests);
                 cJSON_AddNumberToObject(data, "replies", (double)st.replies);
                 cJSON_AddNumberToObject(data, "notifies", (double)st.notifies);
@@ -300,7 +437,8 @@ void xb_observe_bus(xbus_broker *b, xb_conn *c, const xbus_message *msg) {
             /* F-06 健康视图: 复用 stats 计数, 叠加接入层状态, 给出 live/ready/degraded。
              * 复用已有的 bus.read 接口, 不另开匿名端口, 不输出任何凭据。 */
             xbus_broker_stats st;
-            if (xbus_broker_stats_get(b, &st) != XBUS_OK) {
+            kernel_snapshot kernel = {0};
+            if (snapshot_stats(b, &st, &kernel) != XBUS_OK) {
                 code = XBUS_ERR_INTERNAL;
             } else {
                 const int mqtt_enabled = atomic_load(&b->health_mqtt_enabled);
@@ -313,6 +451,7 @@ void xb_observe_bus(xbus_broker *b, xb_conn *c, const xbus_message *msg) {
                 cJSON_AddNumberToObject(data, "modules", (double)st.modules);
                 cJSON_AddNumberToObject(data, "pending", (double)st.pending);
                 add_route_stats(b, data);
+                add_kernel_stats(&kernel, data);
                 cJSON_AddNumberToObject(data, "requests", (double)st.requests);
                 cJSON_AddNumberToObject(data, "replies", (double)st.replies);
                 cJSON_AddNumberToObject(data, "notifies", (double)st.notifies);
@@ -330,6 +469,7 @@ void xb_observe_bus(xbus_broker *b, xb_conn *c, const xbus_message *msg) {
                 cJSON_AddNumberToObject(data, "dedup_bytes", (double)ops.bytes);
                 cJSON_AddNumberToObject(data, "local_reconnects", (double)xb_reconnect_count());
                 add_http_health(b, data);
+                add_access_health(b, data);
                 cJSON_AddNumberToObject(data, "mqtt_enabled", mqtt_enabled);
                 cJSON_AddNumberToObject(data, "mqtt_connected", mqtt_connected);
                 cJSON_AddNumberToObject(data, "proxy_count",
@@ -346,6 +486,7 @@ void xb_observe_bus(xbus_broker *b, xb_conn *c, const xbus_message *msg) {
                 code = XBUS_ERR_NO_TARGET;
             } else {
                 cJSON_AddNumberToObject(data, "mid", (double)snap_mid);
+                cJSON_AddBoolToObject(data, "proxy", snap_proxy[0]);
                 cJSON_AddNumberToObject(data, "verbs", (double)snap_verbs);
                 arr = cJSON_AddArrayToObject(data, "ops");
                 if (arr != NULL) {
@@ -366,6 +507,7 @@ void xb_observe_bus(xbus_broker *b, xb_conn *c, const xbus_message *msg) {
                     cJSON_AddNumberToObject(one, "mid", (double)snap_mids[i]);
                     cJSON_AddNumberToObject(one, "verbs", (double)snap_mod_verbs[i]);
                     cJSON_AddBoolToObject(one, "proxy", snap_proxy[i]);
+                    if (snap_contract_present[i]) cJSON_AddTrueToObject(one, "has_contract");
                     if (snap_identities[i][0] != '\0')
                         cJSON_AddStringToObject(one, "auth_identity", snap_identities[i]);
                     cJSON_AddItemToArray(arr, one);
@@ -436,13 +578,36 @@ xbus_code xb_observe_state(xb_reactor *r, xb_conn *caller, xb_conn *target, uint
 }
 
 int xbus_broker_stats_get(const xbus_broker *b, xbus_broker_stats *out) {
+    return snapshot_stats(b, out, NULL);
+}
+
+static int snapshot_stats(const xbus_broker *b, xbus_broker_stats *out, kernel_snapshot *s) {
     if (b == NULL || out == NULL) return XBUS_ERR_INVALID_ARG;
     memset(out, 0, sizeof(*out));
     registry_lock((xbus_broker *)b);
     out->conns = (uint64_t)b->connections.count;
     out->modules = (uint64_t)b->modules.count;
     out->pending = xb_hot_pending(b);
-    for (unsigned i = 0; i < b->reactor_count; ++i) out->pending += b->reactors[i].slots.live;
+    if (s) {
+        s->count = b->reactor_count;
+        s->scheduler = b->scheduler;
+        s->pressure_on = atomic_load(&b->pressure_on);
+        s->pressure_off = atomic_load(&b->pressure_off);
+        s->pressure_rejected = atomic_load(&b->pressure_rejected);
+        for (int i = 0; i < b->connections.count; ++i) {
+            xb_reactor *owner = b->connections.entries[i]->owner;
+            if (owner) ++s->rows[owner->index].conns;
+        }
+    }
+    for (unsigned i = 0; i < b->reactor_count; ++i) {
+        const xb_reactor *r = &b->reactors[i];
+        out->pending += r->slots.live;
+        if (s) {
+            s->rows[i].pending = r->slots.live;
+            s->rows[i].capacity = r->slots.capacity;
+            s->rows[i].stats = r->stats;
+        }
+    }
     registry_unlock((xbus_broker *)b);
     for (unsigned i = 0; i < XBUS_BROKER_MAX_REACTORS; ++i) {
         out->requests += atomic_load_explicit(&b->counters[i].requests, memory_order_relaxed);

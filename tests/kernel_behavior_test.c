@@ -91,7 +91,12 @@ static void registration(void) {
     bad->closing = 1;
     xb_session_open(b, bad, hello);
     CHECK(!bad->opened && !b->modules.count && !b->watch_gen);
+    xbus_module_policy policy = {.max_queue_bytes = 1, .disable_stream = 1};
+    CHECK(!xbus_broker_set_module_policy(b, "sensor", &policy));
     xb_session_open(b, mod, hello);
+    CHECK(!(mod->feat & XBUS_FEAT_STREAM) && mod->policy.max_queue_bytes == 1);
+    CHECK(!xbus_broker_set_module_policy(b, "sensor", NULL));
+    CHECK(mod->policy.max_queue_bytes == 1 && !mod->data_qbytes);
     CHECK(mod->opened && !mod->ready && mod->qcount == 1 && mod->heartbeat_interval_ms);
     CHECK(b->modules.count == 1 && b->watch_gen == 1 && watch->qcount == 3);
     xb_registry_ready(b, mod);
@@ -99,6 +104,12 @@ static void registration(void) {
     CHECK(xb_routes_find(&b->modules.routes, mod->mid) == mod);
     xbus_broker_stats stats;
     CHECK(xbus_broker_stats_get(b, &stats) == XBUS_OK && stats.modules == 1);
+    /* 配额小于数据帧时，握手 ACK 仍可入队，业务转发失败后必须退回所有索引。 */
+    xbus_message request = {.kind = XBUS_REQUEST, .req_id = 10, .dst = "sensor", .op = "read", .body = "{}"};
+    xb_field_view body = {(const uint8_t *)request.body, 2};
+    xb_route_message(b, watch, &request, 0, &body, 0);
+    CHECK(!mod->inflight[0].count && !b->reactors[0].slots.live && !mod->data_qbytes);
+    CHECK(!watch->inflight[0].caller_head && b->reactors[0].stats.rejected == 1);
     xbus_message update = {.kind = XBUS_REGISTER, .req_id = 8};
     uint8_t buf[16];
     size_t used = 0;
@@ -108,8 +119,10 @@ static void registration(void) {
     xb_registry_update(b, mod, &update, &view);
     CHECK(mod->op_count == 1 && b->watch_gen == 2);
     xb_conn_cleanup(b, mod);
-    CHECK(!b->modules.count && !b->modules.routes.ready && b->watch_gen == 3 && watch->qcount == 5);
+    CHECK(!b->modules.count && !b->modules.routes.ready && b->watch_gen == 3 && watch->qcount == 6);
     query(watch, "list", NULL, XBUS_OK, "modules");
+    query(watch, "read", "{\"target\":\"health\"}", XBUS_OK, "\"rejected\":1");
+    query(watch, "read", "{\"target\":\"stats\"}", XBUS_OK, "\"p99_us\":0");
     query(watch, "read", "{\"target\":\"stats\"}", XBUS_OK, "pending");
     query(watch, "read", "{\"target\":\"health\"}", XBUS_OK, "ready");
     query(watch, "read", "{\"target\":\"module\",\"name\":\"sensor\"}", XBUS_ERR_NO_TARGET, NULL);

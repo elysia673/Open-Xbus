@@ -1,6 +1,6 @@
 # XBus 内核模型
 
-[内核组件](../core/bus/src/kernel/)直接参与现有请求路径。它们不新增线程、运行时注册或公开 SDK 接口。
+[内核组件](../core/bus/src/kernel/)直接参与现有请求路径。Broker 的内核模型沿用 Reactor 线程。模块通道在首次合并回包时按需创建辅助发送线程，详见[批量传输](kernel-policy.md#批量传输)。
 
 | 模型 | 组件 | 修改权限 | 集成位置 |
 |---|---|---|---|
@@ -10,7 +10,7 @@
 | 表 | [分片槽表](../core/bus/src/kernel/slot_table.h) | 所属 Reactor 或已暂停分片的维护者 | [Pending](../core/bus/src/kernel/transaction.c) |
 | 并发 | [SPSC 游标](../core/bus/src/kernel/spsc.h) | 每对 Reactor 一个生产者，目标分片只有一个逻辑消费者 | [跨核回复](../core/bus/src/kernel/delivery.c) |
 | 执行 | [SerialExecutor](../core/bus/src/kernel/executor.hpp) | 每个客户端同时只有一个线程推进 | 客户端命令和等待者 |
-| 调度 | [RunnableQueue](../core/bus/src/kernel/scheduler.hpp)、[Reactor 队列](../core/bus/src/kernel/reactor_queue.c) | 客户端推进者或连接归属线程，跨线程事件先进入收件箱 | 批量发送和连接就绪处理 |
+| 调度 | [RunnableQueue](../core/bus/src/kernel/scheduler.hpp)、[Reactor 队列](../core/bus/src/kernel/reactor_queue.c)、[模块公平队列](../core/bus/src/kernel/fair_queue.c) | 客户端推进者或连接归属线程，跨线程事件先进入收件箱 | 批量发送和连接就绪处理 |
 | 依赖 | [Dependencies](../core/bus/src/kernel/dependencies.hpp) | 客户端推进者 | 组、前驱、取消和错误传播 |
 | 计时 | [PageTimers](../core/bus/src/kernel/page_timers.hpp)、[时间轮](../core/bus/src/kernel/timer_wheel.c) | 客户端推进者或所属 Reactor | 请求截止时间、结果保留期和 Pending 回收 |
 | 分发 | [Dispatcher](../core/bus/src/kernel/dispatcher.hpp) | 客户端推进者 | 直投、帧和大正文上传 |
@@ -180,12 +180,12 @@ Broker 票号第 63 位留给直投，位 62 到 20 为 43 位代际，位 19 �
 
 ## 验证
 
-从开源版根目录执行以下命令。八个 `bus.kernel_*` 测试可独立运行，不依赖文件系统监听。
+从开源版根目录执行以下命令。`bus.kernel_*` 测试可独立运行，不依赖文件系统监听。
 
 ```sh
 cmake -S . -B build/kernel -DBUILD_TESTING=ON
 cmake --build build/kernel -j 4 --target \
-  xbus_kernel_models_test xbus_kernel_registry_test xbus_kernel_tickets_test xbus_kernel_runtime_test xbus_kernel_wire_test \
+  xbus_kernel_fault_test xbus_kernel_bench xbus_kernel_models_test xbus_kernel_registry_test xbus_kernel_tickets_test xbus_kernel_runtime_test xbus_kernel_wire_test \
   xbus_kernel_behavior_test xbus_kernel_inbox_test xbus_kernel_route_access_test xbus_watch_order_pair_test \
   xbus_module_index_test xbus_bitmap_test xbus_reactor_budget_test xbus_reactor_routing_test \
   xbus_async_test xbus_async_isolation_test xbus_hot_route_test xbus_shared_route_test
@@ -203,6 +203,10 @@ ctest --test-dir build/kernel --output-on-failure \
 | `bus.kernel_runtime` | 四线程提交、等待重试、关闭唤醒、超时摘链、跨页计时、组取消和 4,097 个节点的错误传播、混合分发和顺序屏障 |
 | `bus.kernel_wire` | 逐字节分帧、损坏的 TLV、字段复用、二进制正文、握手粘包、半帧超时、背压和描述符传递 |
 | `bus.kernel_behavior` | 注册失败回滚、就绪、租约、跨分片取消、碰撞、自调用、断连和停机 |
+| `bus.kernel_fault` | 注入传输故障和内存分配失败，检查清理与资源归还 |
+| `bus.kernel_policy`、`bus.kernel_soak` | 调度、配额、断连与重新注册 |
+| `bus.kernel_governance` | 异步客户端和模块的限流、公平性及背压 |
+| `bus.kernel_benchmark` | 多分片事务路径冒烟测试 |
 | `bus.watch_order_pair` | 两个 Reactor 并发处理注册和订阅，先交付快照再交付事件 |
 | `bus.module_index`、`bus.bitmap`、`bus.reactor_routing` | 哈希冲突、旧票迟到、跨分片借槽和逆序回复 |
 | `bus.reactor_budget` | 并发调拨、跨核归还和精确快照 |

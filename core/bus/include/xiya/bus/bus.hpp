@@ -18,6 +18,8 @@ class error : public std::runtime_error {
 public:
     explicit error(int code)
         : std::runtime_error(xbus_code_text(code)), code_(code) {}
+    error(int code, const std::string& context)
+        : std::runtime_error(context + " (" + xbus_code_text(code) + ")"), code_(code) {}
     int code() const noexcept { return code_; }
 
 private:

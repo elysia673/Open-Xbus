@@ -4,6 +4,9 @@
 
 #include <xiya/bus/frame.h>
 
+/* 仅限完整编码、尚未写出的普通请求。 */
+void xb_frame_resequence(uint8_t *frame, uint32_t sequence);
+
 /* 先判长度矛盾，再判断是否收齐。分帧和完整解码共用同一规则。 */
 static inline int xb_frame_check_lengths(uint16_t header, uint32_t total) {
     if (header < XBUS_FRAME_HEADER_SIZE) return XBUS_FRAME_ERR_HEADER;

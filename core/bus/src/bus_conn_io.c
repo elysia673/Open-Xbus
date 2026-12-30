@@ -1,4 +1,5 @@
 #include "bus_internal.h"
+#include "bus_trace_internal.h"
 
 #include <unistd.h>
 #include <stdlib.h>
@@ -23,6 +24,9 @@ static xbus_code reserve_locked(xb_conn *c, size_t len, xb_out_kind kind, xb_out
     xb_out_item *it;
     if (c->closing) return XBUS_ERR_UNAVAILABLE;
     /* 共用 FIFO 保持 DATA/END 顺序。流积压不能吃掉 RPC 和控制帧的槽位。 */
+    size_t limit = c->policy.max_queue_bytes;
+    if (limit && uses_data_budget(kind) &&
+        (c->data_qbytes >= limit || len > limit - c->data_qbytes)) return XBUS_ERR_UNAVAILABLE;
     if (kind == XB_OUT_STREAM) {
         if (c->stream_qcount >= XB_STREAM_OUT_MAX_MSGS ||
             len > XB_STREAM_OUT_MAX_BYTES - c->stream_qbytes)
@@ -46,6 +50,9 @@ static xbus_code reserve_locked(xb_conn *c, size_t len, xb_out_kind kind, xb_out
     it->next = NULL;
     it->len = len;
     it->kind = kind;
+    it->source = it->ticket = 0;
+    it->deadline = 0;
+    it->credit = 0;
     *out = it;
     return XBUS_OK;
 }
@@ -59,6 +66,13 @@ static void push_locked(xb_conn *c, xb_out_item *it) {
     c->qtail = it;
     c->qcount++;
     c->qbytes += it->len;
+    if (uses_data_budget(it->kind)) {
+        c->data_qbytes += it->len;
+        if (c->policy.queue_high_bytes && !c->backpressured && c->data_qbytes >= c->policy.queue_high_bytes) {
+            c->backpressured = 1;
+            if (c->broker) atomic_fetch_add(&c->broker->pressure_on, 1);
+        }
+    }
     if (it->kind == XB_OUT_STREAM) {
         c->stream_qcount++;
         c->stream_qbytes += it->len;
@@ -121,7 +135,7 @@ xbus_code xb_conn_send_control_line(xb_conn *c, const char *line) {
 }
 
 static xbus_code send_message_internal(xb_conn *c, xbus_message *m, xb_out_kind kind, long long deadline,
-                                       const xb_field_view *validated_body, unsigned slot) {
+                                       const xb_field_view *validated_body, unsigned slot, uint64_t source) {
     xb_frame_plan plan;
     xb_out_item *it;
     if (!c || !m) return XBUS_ERR_INVALID_ARG;
@@ -130,6 +144,18 @@ static xbus_code send_message_internal(xb_conn *c, xbus_message *m, xb_out_kind 
      * 线上帧序与 sequence 不一致 (接收侧 seq_in_last 这个诊断字段因此可能非单调, 将来若要
      * 用 sequence 做乱序检测/重传就是地雷)。原样转发时可复用入站正文的校验结果。 */
     pthread_mutex_lock(&c->qlock);
+    /* 已开始的流、回复、协议控制帧不受软水位阻断。生命周期控制请求
+     * 可用剩余的硬额度，但仍受调用方、模块、全局预算约束。 */
+    unsigned weight = 1;
+    if (m->kind == XBUS_REQUEST && c->policy.control_weight > 1 &&
+        (xb_verb_bit(m->op) & (XBUS_VERB_OPEN | XBUS_VERB_CLOSE | XBUS_VERB_START | XBUS_VERB_STOP)))
+        weight = c->policy.control_weight;
+    if (c->backpressured && weight == 1 &&
+        (m->kind == XBUS_REQUEST || m->kind == XBUS_NOTIFY || m->kind == XBUS_STREAM_OPEN)) {
+        if (c->broker) atomic_fetch_add(&c->broker->pressure_rejected, 1);
+        pthread_mutex_unlock(&c->qlock);
+        return XBUS_ERR_UNAVAILABLE;
+    }
     m->sequence = ++c->seq_out;
     xbus_code rc = xb_refresh_budget(m, deadline)
         ? xb_frame_prepare(m, deadline, validated_body, &plan) : XBUS_ERR_TIMEOUT;
@@ -142,8 +168,18 @@ static xbus_code send_message_internal(xb_conn *c, xbus_message *m, xb_out_kind 
     }
     if (rc == XBUS_OK) {
         rc = xb_frame_write(&plan, (uint16_t)c->proto_ver, (uint8_t *)it->data, it->len);
-        if (rc == XBUS_OK) push_locked(c, it);
-        else {
+        if (rc == XBUS_OK) {
+            if (source && m->kind == XBUS_REQUEST) {
+                it->deadline = deadline;
+                it->ticket = m->req_id;
+                if (c->policy.fair_quantum_bytes) {
+                    it->source = source;
+                    it->sequence = m->sequence;
+                    it->weight = weight;
+                }
+            }
+            push_locked(c, it);
+        } else {
             out_release(c, it);
             xb_out_pool_recycle_locked(c, it);
         }
@@ -158,26 +194,26 @@ xbus_code xb_conn_ring_wake(xb_conn *c, uint64_t first, unsigned count) {
     if (xb_ring_send(c->ring_plus_one - 1, &ev)) return XBUS_OK;
     // 数据报发送失败时对端没有收到任何字节。只转发通知，保留原批次和票号。
     xbus_message wake = {.kind = XBUS_PONG, .req_id = first, .method_id = count};
-    return send_message_internal(c, &wake, XB_OUT_DATA, 0, NULL, XB_RING_WAKE);
+    return send_message_internal(c, &wake, XB_OUT_DATA, 0, NULL, XB_RING_WAKE, 0);
 }
 
 xbus_code xb_conn_send_message(xb_conn *c, xbus_message *m) {
-    return send_message_internal(c, m, XB_OUT_DATA, 0, NULL, 0);
+    return send_message_internal(c, m, XB_OUT_DATA, 0, NULL, 0, 0);
 }
 
-xbus_code xb_conn_forward(xb_conn *c, xbus_message *m, long long deadline,
+xbus_code xb_conn_forward(xb_conn *c, uint64_t source, xbus_message *m, long long deadline,
                           const xb_field_view *validated_body) {
-    return send_message_internal(c, m, XB_OUT_DATA, deadline, validated_body, 0);
+    return send_message_internal(c, m, XB_OUT_DATA, deadline, validated_body, 0, source);
 }
 
 xbus_code xb_conn_send_slot(xb_conn *c, xbus_message *m, long long deadline, unsigned slot) {
     xbus_message notice = *m;
     notice.body = NULL;
-    return send_message_internal(c, &notice, XB_OUT_DATA, deadline, NULL, slot);
+    return send_message_internal(c, &notice, XB_OUT_DATA, deadline, NULL, slot, 0);
 }
 
 xbus_code xb_conn_send_control_message(xb_conn *c, xbus_message *m) {
-    return send_message_internal(c, m, XB_OUT_CONTROL, 0, NULL, 0);
+    return send_message_internal(c, m, XB_OUT_CONTROL, 0, NULL, 0, 0);
 }
 
 static void pop_locked(xb_conn *c) {
@@ -186,6 +222,14 @@ static void pop_locked(xb_conn *c) {
     if (!c->qhead) c->qtail = NULL;
     c->qcount--;
     c->qbytes -= it->len;
+    if (uses_data_budget(it->kind)) {
+        assert(c->data_qbytes >= it->len);
+        c->data_qbytes -= it->len;
+        if (c->backpressured && c->data_qbytes <= c->policy.queue_low_bytes) {
+            c->backpressured = 0;
+            if (c->broker) atomic_fetch_add(&c->broker->pressure_off, 1);
+        }
+    }
     if (it->kind == XB_OUT_STREAM) {
         c->stream_qcount--;
         c->stream_qbytes -= it->len;
@@ -205,6 +249,21 @@ void xb_conn_discard(xb_conn *c) {
     pthread_mutex_unlock(&c->qlock);
 }
 
+/* 必须先释放 qlock 才能进入事务分片。取消、断连和票号复用时不重复结算。 */
+static void expire_queued(xb_conn *c, uint64_t ticket) {
+    xb_reactor *r = &c->broker->reactors[xb_ticket_owner(ticket)];
+    xb_route_enter(r);
+    xb_pending *p = xb_pending_get(r, ticket);
+    if (p && p->target == c && !p->stream) {
+        XB_TRACE_END(r, p, XBUS_ERR_TIMEOUT);
+        ++r->stats.expired;
+        ++r->stats.queue_expired;
+        xb_send_error(p->caller, p->caller_id, 1, XBUS_ERR_TIMEOUT);
+        xb_pending_del(r, ticket);
+    }
+    xb_route_leave(r);
+}
+
 xb_flush_result xb_conn_flush(xb_conn *c) {
     xb_flush_result rc = XB_FLUSH_EMPTY;
     pthread_mutex_lock(&c->qlock);
@@ -213,7 +272,20 @@ xb_flush_result xb_conn_flush(xb_conn *c) {
     while (c->qhead) {
         xb_out_item *it = c->qhead;
         if (!remaining) { rc = XB_FLUSH_YIELD; break; }
+        if (it->source) {
+            xb_fair_schedule(c);
+            it = c->qhead;
+        }
         long long now = xb_now_ms();
+        if (!c->write_off && it->deadline && now >= it->deadline) {
+            uint64_t ticket = it->ticket;
+            pop_locked(c);
+            --remaining;
+            pthread_mutex_unlock(&c->qlock);
+            expire_queued(c, ticket);
+            pthread_mutex_lock(&c->qlock);
+            continue;
+        }
         if (!c->write_until) c->write_until = now + XB_WRITE_DEADLINE_MS;
         if (now >= c->write_until) { rc = XB_FLUSH_ERROR; break; }
         if (!it->len) {
@@ -225,6 +297,7 @@ xb_flush_result xb_conn_flush(xb_conn *c) {
         int count = 0;
         size_t off = c->write_off, bytes = 0;
         for (; it && count < 16 && count < remaining && bytes < XBUS_MAX_MESSAGE; it = it->next) {
+            if (it->source || (!off && it->deadline && now >= it->deadline)) break;
             vec[count++] = (struct iovec){it->data + off, it->len - off};
             bytes += it->len - off;
             off = 0;

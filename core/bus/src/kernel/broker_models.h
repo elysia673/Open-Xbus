@@ -1,7 +1,7 @@
 #ifndef XIYA_KERNEL_BROKER_MODELS_H
 #define XIYA_KERNEL_BROKER_MODELS_H
 
-/* Broker 内部模型间的调用边界。连接与分片由 bus_internal.h 定义。 */
+/* Broker 内部模型间的调用边界。连接与分片由 connection.h 和 reactor.h 定义。 */
 #include "registry.h"
 #include "message.h"
 #include "transaction.h"

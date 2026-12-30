@@ -22,11 +22,18 @@ int main(int argc, char** argv) {
         device.configure({{"file", argv[1]}, {"discovery", "false"}}, &error);
         CHECK(error.empty());
         device.attach_broker(broker);
+        device.set_probe_source("health-check");
         device.open("pair");
         CHECK(device.attached_to_bus() && device.running() && !device.udp_port());
+        {
+            xiya::bus::Client probe({"pair", "health-check"});
+            CHECK(probe.call("device", "read", R"({"v":1})").ok());
+            CHECK(device.activity().calls == 0);
+        }
         xiya::bus::Client client({"pair", "reader"});
         auto result = client.call("device", "read", R"({"v":1})");
         CHECK(result.ok());
+        CHECK(device.activity().calls == 1);
         std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(cJSON_Parse(result.body().c_str()), cJSON_Delete);
         CHECK(cJSON_IsObject(root.get()));
         auto field = [&](const char* key) { return cJSON_GetObjectItemCaseSensitive(root.get(), key); };
@@ -35,6 +42,12 @@ int main(int argc, char** argv) {
         CHECK(cJSON_IsArray(field("modules")));
         CHECK(client.call("device", "read", "{}").code() == XBUS_ERR_INVALID_ARG);
         CHECK(client.call("device", "read", R"({"v":2})").code() == XBUS_ERR_NOT_SUPPORTED);
+        auto system = client.call("device", "read.system", R"({"v":1})");
+#if defined(__linux__)
+        CHECK(system.ok() && system.body().find("\"hostname\"") != std::string::npos);
+#else
+        CHECK(system.code() == XBUS_ERR_UNAVAILABLE);
+#endif
         client.close();
         device.close();
     }

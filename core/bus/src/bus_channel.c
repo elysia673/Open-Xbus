@@ -478,9 +478,126 @@ static void channel_fire_disconnect(xbus_channel *ch) {
 }
 
 static xbus_code channel_read(xbus_channel *ch, xbus_message *out, int timeout_ms,
-                              long long *deadline, int *handled_stream);
+                              long long *deadline, int *handled_stream, int *more);
+
+/* 只有 worker 的普通自动回复可以合并。缓冲非空期间持有帧写权，避免
+ * REGISTER、延迟回复和流插入。辅助线程仅在 worker 被后续回调拖住时发送。 */
+enum { XB_REPLY_MAX_WAIT_US = 200 };
+typedef struct {
+    xbus_channel *ch;
+    pthread_mutex_t lock;
+    pthread_cond_t ready;
+    pthread_t thread;
+    int stop, sleeping;
+    unsigned count;
+    size_t len;
+    uint64_t due;
+    uint8_t buf[16384];
+} reply_batch;
+
+static void flush_replies(reply_batch *q) {
+    xbus_channel *ch = q->ch;
+    if (xb_send_frame(ch->fd, q->buf, q->len) != XBUS_OK) {
+        shutdown(ch->fd, SHUT_RDWR);
+        q->stop = 1;
+    }
+    q->len = q->count = 0;
+    writer_release(ch);
+}
+
+static void *reply_sender(void *arg) {
+    reply_batch *q = arg;
+    pthread_mutex_lock(&q->lock);
+    while (!q->stop) {
+        if (!q->count) {
+            q->sleeping = 1;
+            pthread_cond_wait(&q->ready, &q->lock);
+            q->sleeping = 0;
+            continue;
+        }
+        uint64_t now = xb_sample_us();
+        if (now >= q->due) {
+            flush_replies(q);
+            continue;
+        }
+#ifdef __APPLE__
+        uint64_t wait = q->due - now;
+        struct timespec ts = {0, (long)wait * 1000};
+        int rc = pthread_cond_timedwait_relative_np(&q->ready, &q->lock, &ts);
+#else
+        struct timespec ts = {q->due / 1000000, (long)(q->due % 1000000) * 1000};
+        int rc = pthread_cond_timedwait(&q->ready, &q->lock, &ts);
+#endif
+        if (rc && rc != ETIMEDOUT && q->count) flush_replies(q);
+    }
+    if (q->count) flush_replies(q);
+    pthread_mutex_unlock(&q->lock);
+    return NULL;
+}
+
+static reply_batch *start_sender(xbus_channel *ch) {
+    reply_batch *q = calloc(1, sizeof *q);
+    if (!q) return NULL;
+    q->ch = ch;
+    if (!pthread_mutex_init(&q->lock, NULL)) {
+        if (!writer_cond_init(&q->ready)) {
+            if (!pthread_create(&q->thread, NULL, reply_sender, q)) return q;
+            pthread_cond_destroy(&q->ready);
+        }
+        pthread_mutex_destroy(&q->lock);
+    }
+    free(q);
+    return NULL;
+}
+
+static void stop_sender(reply_batch *q) {
+    if (!q) return;
+    pthread_mutex_lock(&q->lock);
+    q->stop = 1;
+    pthread_cond_signal(&q->ready);
+    pthread_mutex_unlock(&q->lock);
+    pthread_join(q->thread, NULL);
+    pthread_cond_destroy(&q->ready);
+    pthread_mutex_destroy(&q->lock);
+    free(q);
+}
+
+static unsigned paired_return(xbus_channel *ch, uint64_t ticket, int take);
+
+static int batch_reply(xbus_channel *ch, reply_batch **sender, xbus_message *m, int more) {
+    if ((!more && !*sender) || !m->req_id || (m->req_id & XB_HOT_TICKET) ||
+        (ch->returns && paired_return(ch, m->req_id, 0)) ||
+        atomic_load(&ch->closed) || atomic_load(&ch->write_waiters)) return 0;
+    if (!*sender) *sender = start_sender(ch);
+    reply_batch *q = *sender;
+    if (!q) return 0;
+    pthread_mutex_lock(&q->lock);
+    int queued = 0, idle = 0;
+    if (!q->stop && (q->count || (more && atomic_compare_exchange_strong(&ch->writing, &idle, 1)))) {
+        xbus_message msg = *m;
+        msg.sequence = ch->seq_out + 1;
+        msg.src_id = ch->self_mid;
+        size_t len;
+        if (xb_frame_encode_until(&msg, (uint16_t)ch->proto_ver, 0, q->buf + q->len,
+                                  sizeof q->buf - q->len, &len) == XBUS_OK) {
+            ch->seq_out = msg.sequence;
+            q->len += len;
+            uint64_t now = xb_sample_us();
+            if (!q->count++) {
+                q->due = now + XB_REPLY_MAX_WAIT_US;
+                if (q->sleeping) pthread_cond_signal(&q->ready);
+            }
+            queued = 1;
+            if (!more || q->count == 16 || now >= q->due) flush_replies(q);
+        } else if (q->count) flush_replies(q);
+        else writer_release(ch);
+    }
+    pthread_mutex_unlock(&q->lock);
+    return queued;
+}
 
 static void *worker_main(void *arg) {
+    reply_batch *sender = NULL;
     xbus_channel *ch = (xbus_channel *)arg;
     /* 等 on_ready 完成后再开始处理消息, 避免 handler 抢跑 */
     pthread_mutex_lock(&ch->ready_mtx);
@@ -523,8 +640,8 @@ static void *worker_main(void *arg) {
         if (ch->hot && xb_hot_dispatch(ch)) continue;
         xbus_message_init(&in);
         long long deadline = 0;
-        int handled_stream = 0;
-        rc = channel_read(ch, &in, 200, &deadline, &handled_stream);
+        int handled_stream = 0, more = 0;
+        rc = channel_read(ch, &in, 200, &deadline, &handled_stream, &more);
         if (rc == XBUS_ERR_TIMEOUT) continue;
         if (rc != XBUS_OK) {
             xbus_message_free(&in);
@@ -602,7 +719,8 @@ static void *worker_main(void *arg) {
             reply.req_id = in.req_id;
             reply.body = body; /* 所有权转移, 由 message_free 释放 */
             reply.error_code = ec;
-            (void)xbus_channel_write(ch, &reply);
+            if (in.operation_id || !batch_reply(ch, &sender, &reply, more))
+                (void)xbus_channel_write(ch, &reply);
             xbus_message_free(&reply);
         } else {
             /* NOTIFY, 或 handler 调了 xbus_request_defer() 声明"回复稍后自己发":
@@ -617,6 +735,7 @@ static void *worker_main(void *arg) {
          * 连接还在、注册表还在, 但再没人处理请求 (假在线)。 */
         if (ch->hb_interval_ms > 0) ch->hb_last_alive_ms = now_ms();
     }
+    stop_sender(sender);
     xb_hot_worker(NULL);
     xb_hot_disconnect(ch);
     if (!atomic_load(&ch->closed)) atomic_store(&ch->peer_gone, 1);
@@ -812,19 +931,41 @@ void xb_tx_discard(xbus_channel *ch, uint64_t ticket) {
 
 /* 返回 0 表示排空，正数是下一次写截止时间，负数表示连接不可复用。 */
 long long xb_tx_pump(xbus_channel *ch) {
-    for (unsigned n = 0; ch->tx_head && n < 64; ++n) {
+    for (unsigned n = 0, attempts = 0; ch->tx_head && n < 64 && attempts < 64; ++attempts) {
         xb_tx *t = ch->tx_head;
-        if (now_ms() >= t->deadline) {
+        long long now = now_ms();
+        if (now >= t->deadline) {
             if (t->sent || t->ticket) return -1;
             tx_remove(ch, NULL, t, XBUS_ERR_TIMEOUT);
+            ++n;
             continue;
         }
-        xb_write_result result = xb_transport_write(ch->fd, t->data + t->sent, t->len - t->sent);
+        /* 不越过过期帧。一次最多提交 16 条，整轮仍限制为 64 帧。 */
+        xb_write_result result;
+        if (!t->next) {
+            result = xb_transport_write(ch->fd, t->data + t->sent, t->len - t->sent);
+        } else {
+            struct iovec vec[16];
+            unsigned count = 0;
+            for (xb_tx *part = t; part && count < 16 && n + count < 64 && now < part->deadline;
+                 part = part->next)
+                vec[count++] = (struct iovec){part->data + part->sent, part->len - part->sent};
+            result = xb_transport_writev(ch->fd, vec, (int)count, NULL, NULL);
+        }
         if (result.status == XB_WRITE_INTERRUPTED) continue;
         if (result.status == XB_WRITE_BLOCKED) break;
         if (result.status == XB_WRITE_ERROR) return -1;
-        t->sent += result.bytes;
-        if (t->sent == t->len) tx_remove(ch, NULL, t, XBUS_OK);
+        while (result.bytes) {
+            t = ch->tx_head;
+            size_t left = t->len - t->sent;
+            if (result.bytes < left) {
+                t->sent += result.bytes;
+                break;
+            }
+            result.bytes -= left;
+            tx_remove(ch, NULL, t, XBUS_OK);
+            ++n;
+        }
     }
     return ch->tx_head ? ch->tx_head->deadline : 0;
 }
@@ -887,12 +1028,13 @@ xbus_code xbus_module_ready(xbus_channel *ch) {
 
 /* 同一分片通常按低位槽号直接命中。不同分片或不同代际低位冲突时，
  * 只对完整票号匹配的槽执行 CAS，避免遍历过程中写入所有缓存行。 */
-static unsigned take_paired_return(xbus_channel *ch, uint64_t ticket) {
+static unsigned paired_return(xbus_channel *ch, uint64_t ticket, int take) {
     if (!ticket) return 0;
     unsigned hint = atomic_load(&ch->return_hint[ticket & (XB_SHM_SLOTS - 1)]);
     for (unsigned n = 0; n < XB_SHM_SLOTS; ++n) {
         unsigned i = (hint + n) & (XB_SHM_SLOTS - 1);
         if (atomic_load(&ch->return_ticket[i]) != ticket) continue;
+        if (!take) return i + 1;
         uint64_t expected = ticket;
         if (atomic_compare_exchange_strong(&ch->return_ticket[i], &expected, 0)) return i + 1;
     }
@@ -982,7 +1124,7 @@ static xbus_code channel_send(xbus_channel *ch, xbus_message *m, long long deadl
             (m->req_id & XB_RING_TAG) != XB_RING_TAG &&
             plan.body_len <= XB_SHM_BYTES) {
             /* 单写者；旧请求即使延迟完成，也不能覆盖已换代的回包。 */
-            unsigned slot = take_paired_return(ch, m->req_id);
+            unsigned slot = paired_return(ch, m->req_id, 1);
             if (slot) {
                 xb_shm_write(ch->returns, slot, m->req_id, m->body, plan.body_len);
                 plan.len -= XBUS_FRAME_EXT_HEADER_SIZE + plan.body_len;
@@ -1206,11 +1348,11 @@ xbus_code xb_channel_write_json(xbus_channel *ch, xbus_message *m, size_t genera
 }
 
 xbus_code xbus_channel_read(xbus_channel *ch, xbus_message *out, int timeout_ms) {
-    return channel_read(ch, out, timeout_ms, NULL, NULL);
+    return channel_read(ch, out, timeout_ms, NULL, NULL, NULL);
 }
 
 static xbus_code channel_read(xbus_channel *ch, xbus_message *out, int timeout_ms,
-                              long long *deadline, int *handled_stream) {
+                              long long *deadline, int *handled_stream, int *more) {
     xbus_code rc;
     if (!ch || !out) return XBUS_ERR_INVALID_ARG;
     if (!life_enter(ch)) return XBUS_ERR_CLOSED;
@@ -1221,6 +1363,11 @@ static xbus_code channel_read(xbus_channel *ch, xbus_message *out, int timeout_m
     } else {
         const uint8_t *chunk = NULL;
         rc = xb_channel_recv(ch, out, timeout_ms, deadline, handled_stream ? &chunk : NULL);
+        if (more && rc == XBUS_OK && out->kind == XBUS_REQUEST && ch->reader.len > ch->reader.used) {
+            const xb_reader *r = &ch->reader;
+            size_t size;
+            *more = xb_parse_frame((const uint8_t *)r->buf + r->used, r->len - r->used, &size) == XB_PARSE_READY;
+        }
         /* 只有借用正文时才保留读权，处理 OPEN、WINDOW 等前先归还读权。 */
         if (!chunk) atomic_store(&ch->reading, 0);
         if (rc == XBUS_OK && handled_stream) {

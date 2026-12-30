@@ -1,3 +1,5 @@
+#include <xiya/biz/xiya/builtin_ops.hpp>
+#include "option_parse.hpp"
 #include <xiya/biz/xiya/device.hpp>
 #include "device_info.hpp"
 
@@ -32,11 +34,6 @@ discovery::device_info make_info(const Device::config& cfg) {
     info.ips = discovery::local_ipv4_addresses();
     return info;
 }
-
-/* 总线封闭 ops 表: 顺序即 method_id (read=1, execute.info=2)。
- * read 等价旧的 systeminfo/info/read (同一个 on_info); 旧名不再识别。
- * 版本只走 body.v; 同一 op 的多个版本不膨胀 ops 表。 */
-const char* const kDeviceOps[] = {"read", "execute.info"};
 
 using device_info_detail::usage_stats;
 
@@ -133,37 +130,12 @@ std::string trim_copy(const std::string& text) {
     return text.substr(begin, end - begin);
 }
 
-bool parse_u16(const std::string& text, std::uint16_t* out) {
-    if (out == nullptr || text.empty()) return false;
-    unsigned long value = 0;
-    for (char c : text) {
-        if (c < '0' || c > '9') return false;
-        value = value * 10ul + static_cast<unsigned long>(c - '0');
-        if (value > 65535ul) return false;
-    }
-    *out = static_cast<std::uint16_t>(value);
-    return true;
-}
-
 /* options.discovery: JSON 布尔经 module_config 的 option_text 变成 "true"/"false",
  * 手写配置也常直接写成字符串, 两种都收。大小写不敏感; 其它值一律拒 —— 不猜意图,
  * 免得 "off"/"0"/"" 这类写法被静默当成 true 而以为关掉了。 */
-bool parse_bool(const std::string& text, bool* out) {
-    if (out == nullptr) return false;
-    std::string lower;
-    lower.reserve(text.size());
-    for (char c : text) {
-        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-    }
-    if (lower == "true") {
-        *out = true;
-        return true;
-    }
-    if (lower == "false") {
-        *out = false;
-        return true;
-    }
-    return false;
+bool discovery_enabled(std::string text, bool& out) {
+    for (char& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return option::boolean(text, out);
 }
 
 bool valid_module_name(const std::string& name) {
@@ -321,7 +293,7 @@ bool device_info_detail::add_info(cJSON* root, const utsname& system, const std:
 struct Device::impl {
     mutable std::mutex mutex;
     Device::config cfg;                   /* 手工模式配置 (文件模式只用到 udp_port) */
-    std::string module_name{"device"};    /* 总线地址 */
+    std::string module_name{builtin::device};    /* 总线地址 */
     std::string file;                     /* 模块模式: 设备数据文件 (空 = 手工模式) */
     xbus_broker* broker{nullptr};         /* Module::attach_broker 注入 */
     std::unique_ptr<discovery::discovery_server> server;
@@ -376,7 +348,7 @@ bool Device::reload_file(std::string* text) const {
 // ---------------------------------------------------------------- Module 契约
 
 const char* Device::name() const {
-    if (impl_ == nullptr) return "device";
+    if (impl_ == nullptr) return builtin::device;
     return impl_->module_name.c_str();
 }
 
@@ -387,7 +359,7 @@ void Device::configure(const module_options& options, std::string* error) {
     }
 
     std::string next_file;
-    std::string next_module_name = "device";
+    std::string next_module_name = builtin::device;
     std::uint16_t next_udp_port = discovery::kDefaultPort;
     bool next_discovery = true;
     std::string err;
@@ -414,14 +386,14 @@ void Device::configure(const module_options& options, std::string* error) {
     }
     if (err.empty()) {
         if (const std::string* text = opt("udp_port"); text != nullptr) {
-            if (!parse_u16(trim_copy(*text), &next_udp_port)) {
+            if (!option::integer(trim_copy(*text), next_udp_port)) {
                 err = "device: options.udp_port 必须是 0..65535 的整数";
             }
         }
     }
     if (err.empty()) {
         if (const std::string* text = opt("discovery"); text != nullptr) {
-            if (!parse_bool(trim_copy(*text), &next_discovery)) {
+            if (!discovery_enabled(trim_copy(*text), next_discovery)) {
                 err = "device: options.discovery 必须是 true 或 false";
             }
         }
@@ -580,8 +552,8 @@ discovery::device_info Device::udp_info() const {
 
 int Device::on_request(xbus_request* r) {
     static constexpr versioned_handler kHandlers[] = {
-        {"read", 1, &Device::on_info},
-        {"execute.info", 1, &Device::on_execute_info},
+        {builtin::op::read, 1, &Device::on_info},
+        {builtin::op::read_system, 1, &Device::on_read_system},
     };
     return dispatch_versioned(r, kHandlers, sizeof(kHandlers) / sizeof(kHandlers[0]));
 }
@@ -603,7 +575,7 @@ int Device::on_info(xbus_request* r) {
     return 0;
 }
 
-int Device::on_execute_info(xbus_request* r) {
+int Device::on_read_system(xbus_request* r) {
     struct utsname system {};
     usage_stats memory{};
     usage_stats disk{};
@@ -685,7 +657,7 @@ void Device::stop_discovery() noexcept {
 }
 
 void Device::on_bind(Endpoint &bus) {
-    bind_native(bus, kDeviceOps, &Device::on_request, this);
+    bind_native(bus, builtin::device_ops, &Device::on_request, this);
 }
 
 bool Device::attach_to_bus(xbus_broker* b, const char* socket_path, const char* module_name) {
@@ -696,7 +668,7 @@ bool Device::attach_to_bus(xbus_broker* b, const char* socket_path, const char* 
         impl_->bus_b = b;
     }
     try {
-        open_bus(module_name && *module_name ? module_name : "device", socket_path);
+        open_bus(module_name && *module_name ? module_name : builtin::device, socket_path);
         return true;
     } catch (...) {
         std::lock_guard<std::mutex> lock(impl_->mutex);

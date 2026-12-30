@@ -1,0 +1,12 @@
+[package]
+name = "xbus-module"
+version = "0.3.0"
+edition = "2021"
+description = "Standalone Xiya XBUS v1 Unix socket module SDK"
+
+[dependencies]
+serde_json = "1"
+libc = "0.2"
+
+[profile.release]
+strip = true

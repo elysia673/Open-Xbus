@@ -11,6 +11,8 @@ set(XIYA_BUS_SOURCES
     ${XIYA_CORE_DIR}/bus/src/bus_rpc.c
     ${XIYA_CORE_DIR}/bus/src/kernel/parser.c
     ${XIYA_CORE_DIR}/bus/src/kernel/message.c
+    ${XIYA_CORE_DIR}/bus/src/kernel/policy.c
+    ${XIYA_CORE_DIR}/bus/src/kernel/fair_queue.c
     ${XIYA_CORE_DIR}/bus/src/kernel/transport.c
     ${XIYA_CORE_DIR}/bus/src/kernel/budget.c
     ${XIYA_CORE_DIR}/bus/src/kernel/module_table.c

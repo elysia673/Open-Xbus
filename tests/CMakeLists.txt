@@ -38,6 +38,23 @@ bus_test(reactor_budget xbus_smallcaps reactor_budget_test.c)
 bus_test(reactor_routing xbus_smallcaps reactor_routing_test.c "${bus_src}/bus_reactor.c")
 target_compile_definitions(xbus_reactor_routing_test PRIVATE accept=test_accept_pair)
 
+add_library(xbus_fault_pool OBJECT "${bus_src}/bus_out_pool.c")
+target_compile_definitions(xbus_fault_pool PRIVATE malloc=fault_alloc)
+target_link_libraries(xbus_fault_pool PRIVATE xiya_bus)
+bus_test(kernel_fault xiya_bus kernel_fault_test.c "${bus_src}/kernel/transport.c"
+         $<TARGET_OBJECTS:xbus_fault_pool>)
+target_include_directories(xbus_kernel_fault_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(xbus_kernel_fault_test PRIVATE XB_TRANSPORT_BACKEND_HEADER="fault_transport.h")
+add_test(NAME bus.kernel_policy COMMAND xbus_reactor_routing_test policy)
+add_test(NAME bus.kernel_soak COMMAND xbus_reactor_routing_test policy 1)
+set_tests_properties(bus.kernel_policy bus.kernel_soak PROPERTIES TIMEOUT 30)
+
+add_executable(xbus_kernel_bench kernel_bench.c)
+target_include_directories(xbus_kernel_bench PRIVATE "${bus_src}")
+target_link_libraries(xbus_kernel_bench PRIVATE xiya_bus)
+add_test(NAME bus.kernel_benchmark COMMAND xbus_kernel_bench 2 100)
+set_tests_properties(bus.kernel_benchmark PROPERTIES TIMEOUT 20)
+
 # Pause snapshot delivery to verify ordering against concurrent registrations.
 add_library(xbus_watch_observation OBJECT "${bus_src}/kernel/observation.c")
 target_link_libraries(xbus_watch_observation PRIVATE xiya_bus)
@@ -72,6 +89,8 @@ foreach(name module_lifecycle async hot_route json_template shared_route async_i
         pair_fixture(xbus_${name}_test lifecycle_connect)
     endif()
 endforeach()
+add_test(NAME bus.kernel_governance COMMAND xbus_async_test governance)
+set_tests_properties(bus.kernel_governance PROPERTIES TIMEOUT 30)
 foreach(name local_deadline module_state module_lifecycle async hot_route shared_route reactor)
     add_test(NAME bus.${name}_pool COMMAND xbus_${name}_test 4)
     set_tests_properties(bus.${name}_pool PROPERTIES TIMEOUT 30)
@@ -80,6 +99,8 @@ endforeach()
 add_executable(xbus_json_template_bench EXCLUDE_FROM_ALL json_template_bench.cpp module_lifecycle_pair.c)
 pair_fixture(xbus_json_template_bench lifecycle_connect)
 target_link_libraries(xbus_json_template_bench PRIVATE xiya_bus_cpp)
+
+bus_test(module_executor module_executor module_executor_test.cpp)
 
 add_executable(device_info_test device_info_test.cpp)
 target_include_directories(device_info_test PRIVATE "${PROJECT_SOURCE_DIR}/modules")

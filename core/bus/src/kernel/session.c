@@ -208,9 +208,20 @@ static void handle_handshake(xbus_broker *b, xb_conn *c, const cJSON *root) {
         return;
     }
 
-    /* 映射分配在注册表锁外，未协商的对端始终使用普通帧。 */
+    /* 先读取宿主的注册策略，握手期间修改的策略留给下一次注册。
+     * 禁用共享通道时不创建映射，也不在全局暂停期间分配或销毁映射。 */
+    xbus_module_policy policy = {0};
+    if (as_module) {
+        pthread_mutex_lock(&b->lock);
+        policy = xb_module_policy_locked(b, name);
+        pthread_mutex_unlock(&b->lock);
+    }
+    const int framed_only = policy.max_pending || policy.max_queue_bytes || policy.max_streams ||
+                            policy.reactor_plus_one || policy.disable_stream || policy.max_pending_per_caller ||
+                            policy.fair_quantum_bytes || policy.queue_high_bytes || policy.caller_rate;
     const cJSON *group = cJSON_GetObjectItemCaseSensitive(root, "shm_v5");
-    int eligible = b->hot && c->transport == XB_TRANSPORT_UNIX && !auth_identity &&
+    int eligible = !framed_only && !policy.disable_shared_memory &&
+        b->hot && c->transport == XB_TRANSPORT_UNIX && !auth_identity &&
         !cJSON_IsTrue(forward) && cJSON_IsString(group) && strlen(group->valuestring) == 32;
     int ro = -1;
     struct xb_shm *area = as_module && eligible && strcmp(group->valuestring, xb_shm_group())
@@ -230,6 +241,8 @@ static void handle_handshake(xbus_broker *b, xb_conn *c, const cJSON *root) {
     }
     if (!as_module && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "rpc_cancel")))
         c->async_routes = calloc(XB_CALLER_BUCKETS * b->reactor_count, sizeof(*c->async_routes));
+    c->policy = policy;
+    if (policy.disable_stream) c->feat &= ~XBUS_FEAT_STREAM;
     if (eligible) {
         memcpy(c->hot_group, group->valuestring, sizeof c->hot_group);
         c->shared_peer = 1;
@@ -264,7 +277,7 @@ static void handle_handshake(xbus_broker *b, xb_conn *c, const cJSON *root) {
     if (auth_identity != NULL)
         snprintf(c->auth_identity, sizeof(c->auth_identity), "%s", auth_identity);
     c->framed = 1; /* ack 是行文本, 之后的连接内容是二进制帧 */
-    xb_hot_bind(c, root);
+    if (!framed_only) xb_hot_bind(c, root);
     /* 先排入文本 ACK 再发布模块，保证后续二进制帧在 ACK 之后发送。 */
     if (send_handshake_ack(c, 1, 0, c->proto_ver, c->mid) != XBUS_OK) {
         xb_hot_unbind(c);
@@ -339,7 +352,7 @@ int xb_session_ping(xbus_broker *b, xb_conn *c, const xbus_message *msg, uint32_
         return 0;
     }
     xbus_message pong = {.kind = XBUS_PONG, .sequence = msg->sequence};
-    if (xb_conn_send_message(c, &pong) != XBUS_OK) xb_conn_abort(c);
+    if (xb_conn_send_control_message(c, &pong) != XBUS_OK) xb_conn_abort(c);
     return 0;
 }
 

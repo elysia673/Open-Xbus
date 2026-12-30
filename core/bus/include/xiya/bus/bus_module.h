@@ -81,7 +81,7 @@ xbus_code xbus_module_ready(xbus_channel *ch);
 xbus_channel *xbus_request_channel(xbus_request *r);
 
 /* 一个模块 = 投递地址 + handler + 封闭 verb/ops 声明 + 可选机器可读 contract_json。
- * ops 使用 13 个固定主 verb, 可携带非空子名 (如 execute.info); 每个 op 按主 verb 命中 verbs。
+ * ops 使用 13 个固定主 verb, 可携带非空子名 (如 read.system); 每个 op 按主 verb 命中 verbs。
  * method_id = ops 下标 + 1。state 是 Broker 保留查询，无需声明，不占 method_id。 */
 typedef struct xbus_module {
     const char *name;                 /* 投递地址, 全局唯一, 不能含 '.' */

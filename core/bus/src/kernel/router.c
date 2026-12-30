@@ -26,6 +26,14 @@ xb_route_kind xb_route_classify(const xb_conn *c, const xbus_message *m, int *er
     return XB_ROUTE_REQUEST;
 }
 
+static xbus_code admit_rate(xb_reactor *r, xb_conn *caller, const xb_conn *target) {
+    unsigned rate = target->policy.caller_rate;
+    if (!rate || xb_rate_take(&caller->rates[(target->mid - 1u) % XB_MODULES_MAX], target->mid,
+                              rate, target->policy.caller_burst, xb_now_ms())) return XBUS_OK;
+    ++r->stats.rate_rejected;
+    return XBUS_ERR_UNAVAILABLE;
+}
+
 void xb_route_message(xbus_broker *b, xb_conn *c, const xbus_message *input,
                       long long deadline, const xb_field_view *body, uint32_t schema) {
     xbus_message msg = *input;
@@ -53,7 +61,8 @@ void xb_route_message(xbus_broker *b, xb_conn *c, const xbus_message *input,
         xbus_code rc = xb_route_resolve(&b->modules, &msg, 0, &target, &method);
         if (rc != XBUS_OK)
             atomic_fetch_add_explicit(&xb_local_stats(b)->drops, 1, memory_order_relaxed);
-        else if ((rc = xb_forward_to(c, target, &msg, 0, body)) != XBUS_OK)
+        else if ((rc = admit_rate(r, c, target)) != XBUS_OK ||
+                 (rc = xb_forward_to(c, target, &msg, 0, body)) != XBUS_OK)
             atomic_fetch_add_explicit(&xb_local_stats(b)->notify_drops, 1, memory_order_relaxed);
         XB_TRACE_NOTIFY(r, c, target, &msg, method, body->len, rc);
         xb_route_leave(r);
@@ -82,13 +91,26 @@ void xb_route_message(xbus_broker *b, xb_conn *c, const xbus_message *input,
     for (unsigned n = 0; n < b->reactor_count; ++n) {
         xb_reactor *r = &b->reactors[index];
         xb_route_enter(r);
-        if (r->slots.live == r->slots.capacity && n + 1 < b->reactor_count) {
+        msg.op = input->op; /* 上一分片借出的 op 已失效 */
+        rc = xb_route_resolve(&b->modules, &msg, state_query, &target, &method);
+        if (!n && rc == XBUS_OK && !state_query && target->policy.reactor_plus_one &&
+            target->policy.reactor_plus_one != index + 1) {
+            index = target->policy.reactor_plus_one - 1;
+            xb_route_leave(r);
+            /* 不跨区借用目标。切换只允许一次，重新校验地址和方法。 */
+            r = &b->reactors[index];
+            xb_route_enter(r);
+            msg.op = input->op;
+            rc = xb_route_resolve(&b->modules, &msg, state_query, &target, &method);
+        }
+        const int local_state = rc == XBUS_OK && state_query && !target->forward_only;
+        if (rc == XBUS_OK && !local_state && r->slots.live == r->slots.capacity &&
+            n + 1 < b->reactor_count) {
             xb_route_leave(r);
             index = (index + 1) % b->reactor_count;
             continue;
         }
-        rc = xb_route_resolve(&b->modules, &msg, state_query, &target, &method);
-        const int local_state = rc == XBUS_OK && state_query && !target->forward_only;
+        if (rc == XBUS_OK && !local_state) rc = admit_rate(r, c, target);
         if (local_state) {
             XB_TRACE_STATE_REQUEST(r, c, target, &msg, body->len);
             rc = xb_observe_state(r, c, target, caller_id);
@@ -112,6 +134,7 @@ void xb_route_message(xbus_broker *b, xb_conn *c, const xbus_message *input,
                 if (rc != XBUS_OK) xb_pending_del(r, msg.req_id);
             }
         }
+        if (rc == XBUS_ERR_UNAVAILABLE) ++r->stats.rejected;
         XB_TRACE_REQUEST(r, c, target, &msg, caller_id, method, body->len, rc, local_state);
         xb_route_leave(r);
         break;

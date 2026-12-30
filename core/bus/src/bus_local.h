@@ -5,6 +5,21 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+void xb_udp_send_reply(int fd, const char *data, size_t len, const struct sockaddr *peer, size_t peer_len);
+
+/* Dispatchers own the meters. Broker borrows them under access_health_lock
+ * until hook removal, so late workers never dereference a stopped broker. */
+typedef struct xb_protocol_meter xb_protocol_meter;
+typedef struct xb_protocol_stats {
+    uint64_t requests, failed, timed_out, stream_opens, queued, rejected;
+} xb_protocol_stats;
+xb_protocol_meter *xb_meter_create(const char *name);
+void xb_meter_attach(xbus_broker *, xb_protocol_meter *);
+void xb_meter_free(xb_protocol_meter *);
+void xb_meter_record(xb_protocol_meter *, int code, int stream);
+void xb_meter_queue(xb_protocol_meter *, uint64_t depth, uint64_t rejected);
+xb_protocol_stats xb_meter_snapshot(const xb_protocol_meter *);
+
 /* 网关在队列或名额变化时发布数值快照。Broker 不持有网关对象或回调。 */
 typedef struct xb_http_health {
     uint64_t workers, busy_workers, stream_workers;

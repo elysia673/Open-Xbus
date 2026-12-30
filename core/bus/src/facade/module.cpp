@@ -200,13 +200,62 @@ struct Module::impl {
         return entries.back();
     }
 
+    // The channel worker reuses its frame and stack request as soon as invoke
+    // returns. Keep the optional NULL fields intact for native handlers.
+    struct QueuedRequest {
+        xbus_request raw;
+        std::string src, dst, op, body, operation_id, operation_source;
+        explicit QueuedRequest(const xbus_request& input) : raw(input) {
+            auto own = [](const char*& field, std::string& storage) {
+                if (field) {
+                    storage = field;
+                    field = storage.c_str();
+                }
+            };
+            own(raw.src, src);
+            own(raw.dst, dst);
+            own(raw.op, op);
+            own(raw.body, body);
+            own(raw.operation_id, operation_id);
+            own(raw.operation_source, operation_source);
+        }
+    };
+
+    int enqueue(xbus_request* raw, bool business) noexcept {
+        if (stopping.load()) return XBUS_ERR_CLOSED;
+        try {
+            auto job = std::make_shared<QueuedRequest>(*raw);
+            const int rc = options.executor->submit([this, job, business](int status, uint32_t remaining) {
+                auto& r = job->raw;
+                r.timeout_ms = remaining;
+                if (!status) status = dispatch(&r, nullptr);
+                if (r.error_code) status = r.error_code;
+                if (business && status) failures.fetch_add(1, std::memory_order_relaxed);
+                // Handler-managed defer()/reply() still owns its own reply.
+                xbus_message reply{};
+                reply.kind = XBUS_REPLY;
+                reply.req_id = r.req_id;
+                reply.error_code = status;
+                reply.body = r.reply_body;
+                if (r.kind == XBUS_REQUEST && !r.deferred)
+                    (void)xbus_channel_write(r.channel, &reply);
+                xbus_message_free(&reply);
+            }, raw->timeout_ms);
+            if (!rc && raw->kind == XBUS_REQUEST) xbus_request_defer(raw);
+            return rc;
+        } catch (...) { return XBUS_ERR_INTERNAL; }
+    }
+
     static int invoke(xbus_request* raw, xbus_stream* stream) noexcept {
         auto* self = static_cast<impl*>(raw->user);
-        self->calls.fetch_add(1, std::memory_order_relaxed);
+        const auto& source = self->options.probe_source;
+        const bool business = stream || raw->kind != XBUS_REQUEST || source.empty() ||
+                              !raw->src || source != raw->src;
+        if (business) self->calls.fetch_add(1, std::memory_order_relaxed);
         if (stream) self->active_streams.fetch_add(1, std::memory_order_relaxed);
-        const int rc = self->dispatch(raw, stream);
+        const int rc = !stream && self->options.executor ? self->enqueue(raw, business) : self->dispatch(raw, stream);
         if (stream) self->active_streams.fetch_sub(1, std::memory_order_relaxed);
-        if (rc || raw->error_code) self->failures.fetch_add(1, std::memory_order_relaxed);
+        if (business && (rc || raw->error_code)) self->failures.fetch_add(1, std::memory_order_relaxed);
         return rc;
     }
 
@@ -240,6 +289,7 @@ struct Module::impl {
             if (hook) hook();
             std::lock_guard<std::mutex> lock(self.mutex);
             if (self.stopping) throw error(XBUS_ERR_CLOSED);
+            if (self.options.executor) self.options.executor->start();
         } catch (...) {
             self.hook_error = std::current_exception();
             xbus_channel_close(opened); // 通知 C 层中止 open，回收尚未放行的 worker
@@ -265,6 +315,8 @@ struct Module::impl {
 
     // 先中断在途写，再撤销本轮回复权。关闭期间不持状态锁，允许 worker 查询状态。
     void disconnect(xbus_channel* ch) noexcept {
+        // No queued request may outlive this generation's channel or port.
+        if (options.executor) options.executor->stop();
         if (!ch) return;
         const int fd = xbus_channel_fd(ch);
         if (fd >= 0) ::shutdown(fd, SHUT_RDWR);

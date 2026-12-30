@@ -13,7 +13,7 @@
 //   - udp_port: 省略=54001, "0"=系统分配, "N"=固定端口
 //   - discovery: 省略=true。设 false 则**不启动 UDP discovery 服务端**(不 bind 任何端口),
 //     此时 udp_port 被忽略、合并 JSON 里的 discovery_port 报 0。
-//     **只关 UDP 面**: 模块照常注册到总线, read/execute.info 可用。
+//     **只关 UDP 面**: 模块照常注册到总线, read/read.system 可用。
 //     例: {"options":{"file":"config/device.json","discovery":false}}
 //
 // 两种用法:
@@ -26,11 +26,11 @@
 //   UDP discovery 信封仍是 {"status":true,"code":0,"data":<合并JSON>};
 //   前缀过滤只用其中可选的 "device" 字段 (每次应答重读, 匹配也用活数据)
 //
-// 总线 ops = {"read","execute.info"} (method_id: read=1, execute.info=2);
+// 总线 ops = {"read","read.system"} (method_id: read=1, read.system=2);
 // verbs = READ|EXECUTE; 旧名 systeminfo/info 已收敛到 read, 不再识别。
 // op 版本只走 body.v (当前为 v1):
 //   read v1 {"v":1} -> 合并后的完整 JSON (target 忽略)
-//   execute.info v1 {"v":1} -> Linux: hostname、os_version、kernel_version、architecture，
+//   read.system v1 {"v":1} -> Linux: hostname、os_version、kernel_version、architecture，
 //                              memory_display 和 disk_display 为已用 / 总量 (使用率)，
 //                              保留内存与根文件系统的百分比、已用字节数、总字节数。
 //                              其他平台: UNAVAILABLE
@@ -107,7 +107,7 @@ private:
     void stop_discovery() noexcept;
     static int on_request(xbus_request *r);
     static int on_info(xbus_request *r);
-    static int on_execute_info(xbus_request *r);
+    static int on_read_system(xbus_request *r);
 
     // 总线面: 文件 JSON 为底, 运行时三件套覆盖; 手工模式=encode_info(info())
     std::string merged_json() const;

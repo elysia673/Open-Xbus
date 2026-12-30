@@ -18,11 +18,19 @@
 #endif
 
 static _Thread_local xb_reactor *current;
+#ifndef NDEBUG
+_Thread_local const xbus_broker *xb_registry_guard;
+_Thread_local const xb_reactor *xb_shard_guard;
+#endif
 
 /* 归属线程只公布访问状态。跨区借槽、同步代投等例外路径由已有的
  * 注册锁串行化，只暂停所需的分片。不能用 xb_executor_index 判断
  * 身份，外部线程的统计也会记到 0 号分片。 */
 void xb_route_enter(xb_reactor *r) {
+#ifndef NDEBUG
+    assert(!xb_registry_guard && !xb_shard_guard);
+    xb_shard_guard = r;
+#endif
     if (current != r) {
         pthread_mutex_lock(&r->broker->lock);
         xb_access_pause(&r->access);
@@ -36,6 +44,10 @@ void xb_route_enter(xb_reactor *r) {
 }
 
 void xb_route_leave(xb_reactor *r) {
+#ifndef NDEBUG
+    assert(xb_shard_guard == r);
+    xb_shard_guard = NULL;
+#endif
     if (current == r) {
         xb_owner_leave(&r->access);
     } else {
@@ -168,6 +180,8 @@ xbus_code xbus_broker_set_reactors(xbus_broker *b, unsigned count) {
     if (atomic_load(&b->serve_active) || atomic_load(&b->cleaned) || atomic_load(&b->running) ||
         atomic_load(&b->listen_fd) >= 0 || b->connections.count) return XBUS_ERR_INVALID_STATE;
     if (count == b->reactor_count) return XBUS_OK;
+    for (unsigned i = 0; i < XB_MODULES_MAX; ++i)
+        if (b->policies[i].policy.reactor_plus_one > count) return XBUS_ERR_INVALID_ARG;
     xb_reactor *pool = xb_aligned_zero(count * sizeof(*pool));
     if (!pool) return XBUS_ERR_INTERNAL;
     for (unsigned i = 0; i < count; ++i) {
@@ -369,8 +383,10 @@ void xb_broker_add_conn(xbus_broker *b, int fd, xb_transport tr) {
         return;
     }
     c->reader->fd = fd;
-    c->owner = &b->reactors[b->next_reactor++ % b->reactor_count];
+    atomic_init(&c->pending_used, 0);
+    atomic_init(&c->streams_used, 0);
     pthread_mutex_lock(&b->lock);
+    c->owner = xb_select_reactor_locked(b);
     xb_connections_add(&b->connections, c);
     pthread_mutex_unlock(&b->lock);
     /* serve 前可直接装配测试连接。运行中交给 owner 注册 fd。 */
@@ -555,6 +571,7 @@ static void *run_loop(void *arg) {
     int primary = r == b->reactors;
     current = r;
     long long next_check = xb_now_ms(), next_maintenance = next_check + 1000;
+    int expiring = 0;
     while (atomic_load(&b->running)) {
         long long now = xb_now_ms();
         if (atomic_load_explicit(&r->result_sources, memory_order_acquire)) {
@@ -562,10 +579,12 @@ static void *run_loop(void *arg) {
             xb_drain_completions(r);
             xb_route_leave(r);
         }
-        if (now >= next_check) {
+        if (expiring || now >= next_check) {
             xb_route_enter(r);
-            xb_pending_expire(r, now);
+            expiring = xb_pending_expire_batch(r, now, 256);
             xb_route_leave(r);
+        }
+        if (now >= next_check) {
             check_timeouts(r, now);
             next_check = now + 50;
         }
@@ -573,7 +592,7 @@ static void *run_loop(void *arg) {
             xb_broker_maintain(b, now);
             next_maintenance = now + 1000;
         }
-        long long until = next_check;
+        long long until = expiring ? now : next_check;
         if (primary && b->reject_fd >= 0 && b->reject_until < until) until = b->reject_until;
         if (r->wake_mask) flush_wakes(r);
         collect_inboxes(r, now < until);

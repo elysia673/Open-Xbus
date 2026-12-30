@@ -1,4 +1,5 @@
-#include "../bus_internal.h"
+#include "connection.h"
+#include "reactor_queue.h"
 #include <assert.h>
 
 void xb_ready_add(xb_ready_queue *queue, xb_conn *c, unsigned events) {

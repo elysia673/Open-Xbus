@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <future>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -451,6 +452,103 @@ static void exercise(xbus_broker* b, bool bench) {
     expect(XBUS_ERR_CLOSED, [&]{ c.submit("sensor", "read"); });
 }
 // 4 个 Reactor，每个客户端对应一个模块。所有线程预热完成后统一起跑。
+static void governance(xbus_broker* b) {
+    xbus_module_policy policy{};
+    policy.max_pending = 4;
+    policy.max_pending_per_caller = 3;
+    policy.fair_quantum_bytes = 256;
+    CHECK(xbus_broker_set_module_policy(b, "limited", &policy) == XBUS_OK);
+    std::promise<void> entered, release, slow, resume;
+    Module module("limited");
+    module.on("read", [&](Request& r) {
+        std::string body = r.body();
+        if (body == "1") {
+            entered.set_value();
+            release.get_future().wait();
+        } else if (body == "3") {
+            slow.set_value();
+            resume.get_future().wait();
+        }
+        return Result::success(body);
+    }).start();
+    Client a({"pair", "same"}), z({"pair", "same"});
+    auto ids = a.submit_batch({{"limited", "read", "1"}, {"limited", "read", "2"},
+                               {"limited", "read", "3"}, {"limited", "read", "4"}});
+    CHECK(entered.get_future().wait_for(2s) == std::future_status::ready);
+    CHECK(a.collect(ids[3], 1000).code() == XBUS_ERR_UNAVAILABLE);
+    // 两条同名连接独立计费。第二个调用者仍能占用最后一个槽。
+    auto other = z.submit_batch({{"limited", "read", "5"}, {"limited", "read", "6"}});
+    CHECK(z.collect(other[1], 1000).code() == XBUS_ERR_UNAVAILABLE);
+    release.set_value();
+    CHECK(slow.get_future().wait_for(2s) == std::future_status::ready);
+    // 第三条 handler 等待期间前两条回复必须可见。
+    CHECK(a.collect(ids[0], 1000).body() == "1" && a.collect(ids[1], 1000).body() == "2");
+    CHECK(!a.wait(ids[2], 0));
+    resume.set_value();
+    CHECK(a.collect(ids[2], 1000).body() == "3" && z.collect(other[0], 1000).body() == "5");
+    CHECK(a.call("limited", "read", "7").body() == "7");
+    CHECK(!a.pending() && !z.pending());
+
+    policy.caller_rate = policy.caller_burst = 1;
+    CHECK(xbus_broker_set_module_policy(b, "paced", &policy) == XBUS_OK);
+    Module paced("paced");
+    paced.on("read", [](Request& r) { return Result::success(r.body()); }).start();
+    auto pair = a.submit_batch({{"paced", "read", "8"}, {"paced", "read", "9"}});
+    CHECK(a.collect(pair[0], 1000).body() == "8");
+    CHECK(a.collect(pair[1], 1000).code() == XBUS_ERR_UNAVAILABLE);
+    CHECK(z.call("paced", "read", "10").body() == "10");
+    CHECK(a.call("limited", "read", "11").body() == "11");
+}
+
+// 所有客户端共享一个模块，按调用者测量从提交到整批取完的墙钟耗时。
+static void latency(xbus_broker* b) {
+    CHECK(xbus_broker_set_hot_enabled(b, 0) == XBUS_OK);
+    Module module("shared");
+    module.on("read", [](Request& r) {
+        if (std::string_view(r.body()) == "true") std::this_thread::sleep_for(1ms);
+        return Result::success(r.body());
+    }).start();
+    std::puts("clients,batch,mixed,rpc_per_second,batch_p50_us,batch_p99_us");
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        const unsigned count = mode ? 4 : 1, batch = mode ? 8 : 1;
+        std::vector<double> samples[4];
+        std::atomic<unsigned> ready{0};
+        std::promise<void> start;
+        auto gate = start.get_future().share();
+        std::vector<std::thread> threads;
+        Clock::time_point done[4];
+        for (unsigned i = 0; i < count; ++i) threads.emplace_back([&, i] {
+            Client client({"pair", "caller" + std::to_string(i)});
+            std::vector<AsyncCall> calls(batch, {"shared", "read", "false"});
+            for (unsigned n = 0; n < 20; ++n)
+                CHECK(client.collect_batch(client.submit_batch(calls), 3000).back().ok());
+            samples[i].reserve(1000);
+            ++ready;
+            gate.wait();
+            for (unsigned n = 0; n < 1000; ++n) {
+                calls.back().body = mode == 2 && (n + i * 4) % 16 == 0 ? "true" : "false";
+                auto t = Clock::now();
+                auto replies = client.collect_batch(client.submit_batch(calls), 3000);
+                samples[i].push_back(std::chrono::duration<double, std::micro>(Clock::now() - t).count());
+                CHECK(replies.size() == batch);
+                for (unsigned k = 0; k < batch; ++k)
+                    CHECK(replies[k].ok() && replies[k].body() == calls[k].body);
+            }
+            done[i] = Clock::now();
+        });
+        until([&]{ return ready == count; });
+        auto begin = Clock::now();
+        start.set_value();
+        for (auto& t : threads) t.join();
+        double elapsed = std::chrono::duration<double>(*std::max_element(done, done + count) - begin).count();
+        std::vector<double> all;
+        for (auto& v : samples) all.insert(all.end(), v.begin(), v.end());
+        std::sort(all.begin(), all.end());
+        std::printf("%u,%u,%u,%.1f,%.1f,%.1f\n", count, batch, mode == 2 ? 1u : 0u,
+                    all.size() * batch / elapsed, all[all.size()/2 - 1], all[all.size()*99/100 - 1]);
+    }
+}
+
 static void scale(xbus_broker* b, unsigned count) {
     CHECK(count == 1 || count == 2 || count == 4);
     std::unique_ptr<Module> modules[4];
@@ -637,6 +735,8 @@ int main(int argc, char** argv) {
     lifecycle_prepare(b);
     std::thread loop([&]{ xbus_broker_serve(b); });
     if (argc == 3 && std::string(argv[1]) == "scale") scale(b, std::atoi(argv[2]));
+    else if (argc == 2 && std::string(argv[1]) == "governance") governance(b);
+    else if (argc == 2 && std::string(argv[1]) == "latency") latency(b);
     else if (argc == 2 && std::string(argv[1]) == "soak") soak(b, true);
     else if (argc == 2 && std::string(argv[1]) == "soak-frame") soak(b, false);
     else if (argc == 2 && std::string(argv[1]) == "soak-batch") soak(b, true, true);

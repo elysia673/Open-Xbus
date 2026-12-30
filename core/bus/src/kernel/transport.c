@@ -6,6 +6,13 @@
 #include <string.h>
 #include <unistd.h>
 
+/* 编译期选择非阻塞 I/O 实现。重试、超时和 fd 所有权始终由这一层管理。 */
+#ifdef XB_TRANSPORT_BACKEND_HEADER
+#include XB_TRANSPORT_BACKEND_HEADER
+#else
+#include "transport_posix.h"
+#endif
+
 #ifdef MSG_NOSIGNAL
 #define XB_SEND_FLAGS (MSG_DONTWAIT | MSG_NOSIGNAL)
 #else
@@ -23,7 +30,7 @@ long xb_shm_send_fd(int fd, struct msghdr *msg, int flags, int pass, int event) 
     c->cmsg_type = SCM_RIGHTS;
     c->cmsg_len = CMSG_LEN(len);
     memcpy(CMSG_DATA(c), fds, len);
-    return sendmsg(fd, msg, flags);
+    return xb_io_sendmsg(fd, msg, flags);
 }
 
 /* 仅在握手 ACK 和确认时接收附带的 fd。截断或额外的描述符必须逐个关闭。 */
@@ -35,7 +42,7 @@ static long xb_shm_recv_fd(xb_reader *r, int flags) {
 #ifdef MSG_CMSG_CLOEXEC
     flags |= MSG_CMSG_CLOEXEC;
 #endif
-    ssize_t n = recvmsg(r->fd, &msg, flags);
+    ssize_t n = xb_io_recvmsg(r->fd, &msg, flags);
     if (n <= 0) return n;
     for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
         if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
@@ -62,7 +69,7 @@ static xb_write_result write_result(ssize_t n) {
 }
 
 xb_write_result xb_transport_write(int fd, const void *data, size_t len) {
-    return write_result(send(fd, data, len, XB_SEND_FLAGS));
+    return write_result(xb_io_send(fd, data, len, XB_SEND_FLAGS));
 }
 
 xb_write_result xb_transport_writev(int fd, struct iovec *vec, int count, int *pass, int *event_plus_one) {
@@ -74,7 +81,7 @@ xb_write_result xb_transport_writev(int fd, struct iovec *vec, int count, int *p
          * 可写时再试一次，区分刚恢复的空间和确实无法发送的控制消息。 */
         if (n < 0 && errno == EMSGSIZE) {
             struct pollfd out = {.fd = fd, .events = POLLOUT};
-            int ready = poll(&out, 1, 0);
+            int ready = xb_io_poll(&out, 1, 0);
             if (!ready) return (xb_write_result){XB_WRITE_BLOCKED, 0};
             if (ready < 0 && errno == EINTR) return (xb_write_result){XB_WRITE_INTERRUPTED, 0};
             if (ready > 0 && (out.revents & POLLOUT))
@@ -92,7 +99,7 @@ xb_write_result xb_transport_writev(int fd, struct iovec *vec, int count, int *p
         return xb_transport_write(fd, vec[0].iov_base, vec[0].iov_len);
     }
     if (count == 1) return xb_transport_write(fd, vec[0].iov_base, vec[0].iov_len);
-    return write_result(sendmsg(fd, &hdr, XB_SEND_FLAGS));
+    return write_result(xb_io_sendmsg(fd, &hdr, XB_SEND_FLAGS));
 }
 
 /* 墙钟总 deadline 内写完 len 字节 (fd 必须已非阻塞)。
@@ -116,7 +123,7 @@ static int send_all(int fd, const char *data, size_t len, long long deadline) {
         long long left = deadline - xb_now_ms();
         if (left <= 0) return -2;
         struct pollfd pfd = {.fd = fd, .events = POLLOUT};
-        int pr = poll(&pfd, 1, (int)left);
+        int pr = xb_io_poll(&pfd, 1, (int)left);
         if (pr == 0) return -2;
         if (pr < 0 && errno != EINTR) return -1;
     }
@@ -173,13 +180,13 @@ xbus_code xb_transport_fill(xb_reader *r, int wait_ms, int nonblock) {
     if (r->len >= sizeof(r->buf) - 1) return XBUS_ERR_TOO_LARGE;
     if (!nonblock) {
         struct pollfd pfd = {.fd = r->fd, .events = POLLIN};
-        int pr = poll(&pfd, 1, wait_ms);
+        int pr = xb_io_poll(&pfd, 1, wait_ms);
         if (!pr) return XBUS_ERR_TIMEOUT;
         if (pr < 0) return errno == EINTR ? XBUS_OK : XBUS_ERR_UNAVAILABLE;
     }
     int flags = nonblock ? MSG_DONTWAIT : 0;
     ssize_t n = r->accept_fd ? xb_shm_recv_fd(r, flags) :
-        recv(r->fd, r->buf + r->len, sizeof(r->buf) - 1 - r->len, flags);
+        xb_io_recv(r->fd, r->buf + r->len, sizeof(r->buf) - 1 - r->len, flags);
     if (!n) return XBUS_ERR_CLOSED;
     if (n < 0) {
         if (errno == EINTR) return XBUS_OK;
